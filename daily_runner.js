@@ -114,16 +114,29 @@ function getMissingPlatforms(slotData) {
   return ALL_PLATFORMS.filter((p) => existing[p] !== "SUCCESS");
 }
 
+function isPidAlive(pid) {
+  const parsed = Number(pid);
+  if (!Number.isInteger(parsed) || parsed <= 0) return false;
+  try {
+    process.kill(parsed, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
 function acquireLock() {
   try {
     if (fs.existsSync(LOCK_FILE)) {
       const stat = fs.statSync(LOCK_FILE);
       const ageMinutes = (Date.now() - stat.mtimeMs) / 60000;
-      if (ageMinutes < 20) {
-        log(`🔒 Another runner instance is active (lock age: ${ageMinutes.toFixed(1)}m). Exiting to avoid profile conflict.`);
+      const lockRaw = fs.readFileSync(LOCK_FILE, "utf8").trim();
+      const lockPid = lockRaw.split(/\s+/)[0];
+      if (isPidAlive(lockPid) && ageMinutes < 35) {
+        log(`🔒 Another runner instance is active (PID: ${lockPid}, lock age: ${ageMinutes.toFixed(1)}m). Exiting to avoid profile conflict.`);
         return false;
       }
-      log(`🧹 Clearing stale lock file (${ageMinutes.toFixed(1)}m old).`);
+      log(`🧹 Clearing stale lock file (PID: ${lockPid || "unknown"}, ${ageMinutes.toFixed(1)}m old).`);
     }
     fs.writeFileSync(LOCK_FILE, `${process.pid} ${new Date().toISOString()}`, "utf8");
     return true;
@@ -170,7 +183,7 @@ function evaluateSlot(status, hours, minutes) {
   }
 
   // 2. Daytime partial catch-up for any missed Morning platforms (before evening window opens)
-  if (!isEveningWindow && morningMissing.length > 0 && (status.morning.catchupCount || 0) < 3) {
+  if (!isEveningWindow && morningMissing.length > 0 && (status.morning.catchupCount || 0) < 5) {
     return {
       slot: "morning",
       platforms: morningMissing,
@@ -187,7 +200,7 @@ function evaluateSlot(status, hours, minutes) {
         reason: "Scheduled Evening Slot (Peak engagement window: 06:00 PM IST)."
       };
     }
-    if (eveningMissing.length > 0 && (status.evening.catchupCount || 0) < 3) {
+    if (eveningMissing.length > 0 && (status.evening.catchupCount || 0) < 5) {
       return {
         slot: "evening",
         platforms: eveningMissing,
@@ -195,10 +208,13 @@ function evaluateSlot(status, hours, minutes) {
       };
     }
   } else {
+    const morningSummary = status.morning.done
+      ? `Morning slot completed at ${status.morning.postedAt}.`
+      : `Morning slot retry cap reached (${status.morning.catchupCount || 0} attempts).`;
     return {
       slot: null,
       platforms: [],
-      reason: `Morning slot completed at ${status.morning.postedAt}. Evening slot opens at 05:30 PM IST.`
+      reason: `${morningSummary} Evening slot opens at 05:30 PM IST.`
     };
   }
 
@@ -306,6 +322,16 @@ async function runDailyScheduler(forceSlot = null) {
       log(`📌 Headline: "${status[targetSlot].headline}"`);
       log(`🔗 Promoted URL: ${status[targetSlot].url}`);
       log(`📊 Platform Summary: ${JSON.stringify(mergedPlatforms, null, 2)}`);
+
+      // Trigger autonomous X (Twitter) EPFO Lead Hunter routine (3 safe leads per run)
+      try {
+        log(`🔎 Triggering scheduled X (Twitter) EPFO Lead Hunter routine...`);
+        const { huntAndResolveEpfoLeads } = require("./x_lead_hunter");
+        const leadRes = await huntAndResolveEpfoLeads({ maxLeads: 3 });
+        log(`🎯 Lead Hunter completed: ${leadRes.leadsContacted || 0} leads resolved and funneled to WhatsApp.`);
+      } catch (leadErr) {
+        log(`⚠️ Lead Hunter routine error (non-fatal): ${leadErr.message}`);
+      }
     } else {
       log(`❌ Failed to post ${targetSlot.toUpperCase()} after ${maxRetries} attempts.`);
       process.exitCode = 1;
@@ -315,8 +341,25 @@ async function runDailyScheduler(forceSlot = null) {
   }
 }
 
-// Allow CLI override: node daily_runner.js --force-morning / --force-evening
+// Allow CLI override: node daily_runner.js --force-morning / --force-evening / --hunt-leads
 const args = process.argv.slice(2);
+
+if (args.includes("--hunt-leads")) {
+  const { huntAndResolveEpfoLeads } = require("./x_lead_hunter");
+  const countArg = args.find(a => a.startsWith("--count="));
+  const maxLeads = countArg ? parseInt(countArg.split("=")[1], 10) : 3;
+  huntAndResolveEpfoLeads({ maxLeads })
+    .then((res) => {
+      console.log(`✅ Standalone Lead Hunter finished: ${res.leadsContacted || 0} leads contacted.`);
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error(`❌ Lead Hunter failed: ${err.message}`);
+      process.exit(1);
+    });
+  return;
+}
+
 const forceSlot = args.includes("--force-morning")
   ? "morning"
   : args.includes("--force-evening")
