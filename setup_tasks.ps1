@@ -2,15 +2,15 @@
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$batPath = Join-Path $scriptDir "run_browser_bot.bat"
+$vbsPath = Join-Path $scriptDir "run_twitter_bot_hidden.vbs"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host " Registering Resilient EPFO Twitter Tasks in Windows" -ForegroundColor Cyan
+Write-Host " Registering Resilient EPFO Omnichannel Tasks in Windows" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "Runner Script: $batPath"
+Write-Host "Hidden Runner Script: $vbsPath"
 
-# Action: launch batch file
-$action = New-ScheduledTaskAction -Execute $batPath -WorkingDirectory $scriptDir
+# Action: launch hidden VBScript runner via wscript.exe (zero window flash)
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`"" -WorkingDirectory $scriptDir
 
 # Settings:
 # - StartWhenAvailable: Run as soon as possible if laptop was off/sleeping at scheduled time!
@@ -53,7 +53,26 @@ try {
     Write-Host "ℹ️ Note: Watchdog trigger skipped: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
+# 5. Continuous Tag & Mention Responder Daemon with Auto-Reconnect (Monitors @EPFOCompliance without delay)
+$mentionVbsPath = Join-Path $scriptDir "run_x_mention_daemon_hidden.vbs"
+$mentionAction = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$mentionVbsPath`"" -WorkingDirectory $scriptDir
+$daemonSettings = New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Days 365) `
+    -MultipleInstances IgnoreNew
+
+try {
+    $mentionTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $mentionTrigger.Delay = "PT30S"
+    Register-ScheduledTask -TaskName "EPFO_Twitter_Mention_Daemon" -Action $mentionAction -Trigger $mentionTrigger -Settings $daemonSettings -User $env:USERNAME -Force | Out-Null
+    Write-Host "✅ Registered Task: EPFO_Twitter_Mention_Daemon (Monitors tags/mentions continuously with auto-reconnect)" -ForegroundColor Green
+} catch {
+    Write-Host "ℹ️ Note: Mention daemon trigger skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+}
+
 Write-Host "`n============================================================" -ForegroundColor Cyan
-Write-Host " All 4 Scheduled Tasks successfully active in Windows!" -ForegroundColor Green
-Write-Host " The bot will automatically post twice daily and self-heal any missed platform." -ForegroundColor Green
+Write-Host " All 5 Scheduled Tasks successfully active in Windows!" -ForegroundColor Green
+Write-Host " The bot will run daily, hunt leads, and reply to tags/mentions without delay." -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Cyan

@@ -27,6 +27,7 @@ series_state.json
 
 # Local tooling & caches
 *.png
+*.log
 __pycache__/
 .claude/
 config.bat

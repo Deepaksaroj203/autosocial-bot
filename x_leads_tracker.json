@@ -1,8 +1,36 @@
 {
   "version": "1.0.0",
   "lastRunAt": null,
-  "totalLeadsContacted": 0,
-  "repliedTweets": {},
-  "repliedUsers": {},
+  "totalLeadsContacted": 3,
+  "repliedTweets": {
+    "2125097292307054715": {
+      "userHandle": "@RAMLALSAMRAI",
+      "tweetUrl": "https://x.com/RAMLALSAMRAI/status/2125097292307054715",
+      "repliedAt": "2026-11-30T14:47:51.037Z",
+      "isDirectMention": true,
+      "diagnosisSummary": "EPFO portal display lag/synchronization issue requiring employer ECR status verification.",
+      "resourceUrl": "https://corporatecompliance.in/blog/ecr-display-lag-trrn-failure-epfo-compliance"
+    },
+    "2117888953135325299": {
+      "userHandle": "@SatyaNMishra2",
+      "tweetUrl": "https://x.com/SatyaNMishra2/status/2117888953135325299",
+      "repliedAt": "2026-11-30T14:48:29.405Z",
+      "isDirectMention": true,
+      "diagnosisSummary": "Addressed ECR delay/TRRN failure via portal sync check and official blog resource, with a WhatsApp advisory funnel.",
+      "resourceUrl": "https://corporatecompliance.in/blog/ecr-display-lag-trrn-failure-epfo-compliance"
+    },
+    "2127396666483597459": {
+      "userHandle": "@ddebmohan",
+      "tweetUrl": "https://x.com/ddebmohan/status/2127396666483597459",
+      "repliedAt": "2026-11-30T14:49:04.623Z",
+      "diagnosisSummary": "The EPFO grievance response indicates a system/software upgrade delay affecting routine processing. Since the claim has been stuck since April, the member needs to verify KYC status, ensure employer digital signatures are active, or file a higher-level CPGRAMS escalation if the local field office continues indefinite closure proposals.",
+      "resourceUrl": "https://corporatecompliance.in/blog/epf-claim-status-pending-under-process-resolution"
+    }
+  },
+  "repliedUsers": {
+    "ramlalsamrai": "2026-11-30T14:47:51.037Z",
+    "satyanmishra2": "2026-11-30T14:48:29.405Z",
+    "ddebmohan": "2026-11-30T14:49:04.623Z"
+  },
   "convertedLeads": []
 }

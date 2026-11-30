@@ -156,8 +156,13 @@ async function generateSolutionTweet(tweetLead, imageBuffer = null) {
   const resourceTitle = matchedResource?.title || "EPFO Statutory Compliance & Resolution Guide";
 
   const modelsToTry = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+  const isMention = !!tweetLead.isDirectMention;
+  const leadContextDesc = isMention
+    ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent assistance.`
+    : `A distressed PF member posted this tweet on X/Twitter:`;
+
   const prompt = `You are the Senior Statutory EPFO Advisor at CorporateCompliance (@EPFOCompliance).
-A distressed PF member posted this tweet on X/Twitter:
+${leadContextDesc}
 User: ${userHandle}
 Tweet Text: "${tweetText}"
 
@@ -170,7 +175,7 @@ ${WA_CONVERSION_LINK}
 CRITICAL RULES:
 1. Frame an authoritative, empathetic 2-part tweet response thread.
 2. TWEET 1 (Diagnosis & Free Statutory Insight):
-   - Start with "${userHandle} Hello!"
+   - ${isMention ? `Start with "${userHandle} Hello! Thanks for reaching out to CorporateCompliance."` : `Start with "${userHandle} Hello!"`}
    - Restate the exact root cause of their error/rejection under statutory rules (e.g. portal verification hold, employer joint declaration, KYC mismatch, EPFO Vishwas guidelines).
    - Give 1 clear actionable step they or their employer must take.
    - Include the verified guide link: ${resourceUrl}
@@ -318,6 +323,175 @@ async function postReplyToTweet(page, tweetLead, solution) {
 }
 
 /**
+ * Scans notifications/mentions and live search for direct tags to @EPFOCompliance,
+ * diagnosing their statutory issue immediately and replying without delay.
+ */
+async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) {
+  let mentionsContacted = 0;
+  const mentionUrls = [
+    "https://x.com/notifications/mentions",
+    `https://x.com/search?q=${encodeURIComponent(OUR_TWITTER_HANDLE)}&f=live`
+  ];
+
+  log(`🔔 Checking for direct tags & mentions directed at ${OUR_TWITTER_HANDLE}...`);
+
+  for (const targetUrl of mentionUrls) {
+    if (mentionsContacted >= maxMentions) break;
+    log(`🔎 Inspecting mentions channel: ${targetUrl}...`);
+
+    try {
+      await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
+      await page.waitForTimeout(3000);
+
+      // Scroll gently to ensure fresh items load
+      await page.mouse.wheel(0, 600);
+      await page.waitForTimeout(1500);
+
+      const articles = await page.locator('article[data-testid="tweet"]').all();
+      log(`📋 Discovered ${articles.length} potential mention/tweet items.`);
+
+      for (const article of articles) {
+        if (mentionsContacted >= maxMentions) break;
+        try {
+          const statusLinkEl = article.locator('a[href*="/status/"]').first();
+          if (!await statusLinkEl.isVisible({ timeout: 1000 }).catch(() => false)) continue;
+
+          const href = await statusLinkEl.getAttribute("href");
+          const statusMatch = href ? href.match(/\/status\/(\d+)/) : null;
+          if (!statusMatch) continue;
+          const tweetId = statusMatch[1];
+          const tweetUrl = `https://x.com${href.split("?")[0]}`;
+
+          const userText = await article.locator('[data-testid="User-Name"]').first().innerText().catch(() => "");
+          const handleMatch = userText.match(/@([a-zA-Z0-9_]+)/);
+          const userHandle = handleMatch ? `@${handleMatch[1]}` : null;
+
+          if (!userHandle || userHandle.toLowerCase() === OUR_TWITTER_HANDLE.toLowerCase()) {
+            continue; // Skip our own tweets
+          }
+
+          if (hasBeenProcessed(tracker, tweetId, userHandle)) {
+            continue; // Already processed
+          }
+
+          const tweetText = await article.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
+          if (!tweetText || tweetText.trim().length === 0) continue;
+
+          // Check for attached screenshot
+          const photoImg = article.locator('[data-testid="tweetPhoto"] img').first();
+          const hasPhoto = await photoImg.isVisible({ timeout: 500 }).catch(() => false);
+          let photoUrl = null;
+          if (hasPhoto) {
+            photoUrl = await photoImg.getAttribute("src").catch(() => null);
+          }
+
+          log(`⚡ DIRECT TAG/MENTION DETECTED from ${userHandle}!`);
+          log(`📝 Content: "${tweetText.replace(/\n/g, " ").slice(0, 150)}..."`);
+          if (photoUrl) log(`📸 Error Screenshot Attached: ${photoUrl}`);
+
+          let imageBuffer = null;
+          if (photoUrl) {
+            imageBuffer = await downloadImageBuffer(photoUrl);
+          }
+
+          const tweetLead = {
+            tweetId,
+            tweetUrl,
+            userHandle,
+            tweetText,
+            matchedClues: ["@EPFOCompliance_direct_tag"],
+            isDirectMention: true
+          };
+
+          log(`🤖 Generating immediate statutory reply for tagged user ${userHandle}...`);
+          const solution = await generateSolutionTweet(tweetLead, imageBuffer);
+
+          log(`💬 Tweet 1: ${solution.tweet1}`);
+          log(`💬 Tweet 2: ${solution.tweet2}`);
+
+          await postReplyToTweet(page, tweetLead, solution);
+
+          tracker.repliedTweets[tweetId] = {
+            userHandle,
+            tweetUrl,
+            repliedAt: new Date().toISOString(),
+            isDirectMention: true,
+            diagnosisSummary: solution.diagnosisSummary,
+            resourceUrl: solution.resourceUrl
+          };
+          tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
+          tracker.totalLeadsContacted++;
+          mentionsContacted++;
+          saveTracker(tracker);
+
+          log(`✅ Instant reply delivered to tagged user ${userHandle} without delay!`);
+          await page.waitForTimeout(4000);
+        } catch (itemErr) {
+          log(`⚠️ Error processing mention item: ${itemErr.message}`);
+        }
+      }
+    } catch (urlErr) {
+      log(`⚠️ Error navigating to mentions URL (${targetUrl}): ${urlErr.message}`);
+    }
+  }
+
+  return { mentionsContacted };
+}
+
+/**
+ * Standalone single-run execution to check and reply to tagged mentions
+ */
+async function runMentionCheckOnce({ maxMentions = 5 } = {}) {
+  const tracker = loadTracker();
+  log("🌐 [TAG-CHECK] Launching browser to check for direct mentions...");
+
+  let context;
+  try {
+    context = await chromium.launchPersistentContext(USER_DATA_DIR, {
+      channel: "msedge",
+      headless: false,
+      viewport: { width: 1280, height: 850 },
+      args: ["--disable-blink-features=AutomationControlled"]
+    });
+  } catch (launchErr) {
+    log(`⚠️ Browser profile busy or locked: ${launchErr.message}. Skipping this check cycle.`);
+    return { success: false, reason: "PROFILE_BUSY" };
+  }
+
+  const page = context.pages().length > 0 ? context.pages()[0] : await context.newPage();
+
+  try {
+    await page.goto("https://x.com/home", { waitUntil: "domcontentloaded", timeout: 35000 });
+    const loggedInIndicator = page.locator(
+      '[data-testid="SideNav_AccountSwitcher_Button"], a[data-testid="AppTabBar_Home_Link"], [data-testid="SideNav_NewTweet_Button"]'
+    ).first();
+
+    let isLoggedIn = false;
+    try {
+      await loggedInIndicator.waitFor({ state: "visible", timeout: 15000 });
+      isLoggedIn = true;
+    } catch (_) {
+      isLoggedIn = false;
+    }
+
+    if (!isLoggedIn) {
+      log("❌ Twitter session not logged in.");
+      return { success: false, reason: "NOT_AUTHENTICATED" };
+    }
+
+    const res = await checkAndReplyToMentions(page, tracker, { maxMentions });
+    return { success: true, mentionsContacted: res.mentionsContacted };
+  } catch (err) {
+    log(`❌ Error in runMentionCheckOnce: ${err.message}`);
+    return { success: false, error: err.message };
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+  }
+}
+
+/**
  * Searches X "Latest" tab and hunts high-converting EPFO distress leads
  */
 async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
@@ -361,7 +535,12 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
     }
     log("✅ Authenticated as @EPFOCompliance.");
 
-    // 2. Iterate through search queries
+    // 2. Priority Step: Check direct mentions and tags first
+    log("🔔 Step 1: Checking for direct tags & mentions to @EPFOCompliance...");
+    const mentionRes = await checkAndReplyToMentions(page, tracker, { maxMentions: 5 });
+    leadsContactedThisRun += (mentionRes.mentionsContacted || 0);
+
+    // 3. Iterate through search queries
     for (const query of SEARCH_QUERIES) {
       if (leadsContactedThisRun >= maxLeads) break;
 
@@ -480,8 +659,13 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
 
 module.exports = {
   huntAndResolveEpfoLeads,
+  checkAndReplyToMentions,
+  runMentionCheckOnce,
   scoreTweetLead,
-  hasBeenProcessed
+  hasBeenProcessed,
+  loadTracker,
+  saveTracker,
+  OUR_TWITTER_HANDLE
 };
 
 if (require.main === module) {
@@ -489,10 +673,22 @@ if (require.main === module) {
   const countArg = args.find(a => a.startsWith("--count="));
   const maxLeads = countArg ? parseInt(countArg.split("=")[1], 10) : 3;
 
-  huntAndResolveEpfoLeads({ maxLeads })
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error(err);
-      process.exit(1);
-    });
+  if (args.includes("--check-mentions") || args.includes("--mentions")) {
+    runMentionCheckOnce({ maxMentions: maxLeads })
+      .then((res) => {
+        console.log(`✅ Mentions check completed. Contacted: ${res.mentionsContacted || 0}`);
+        process.exit(0);
+      })
+      .catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+  } else {
+    huntAndResolveEpfoLeads({ maxLeads })
+      .then(() => process.exit(0))
+      .catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+  }
 }
