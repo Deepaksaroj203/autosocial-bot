@@ -2,8 +2,8 @@
 // Searches live EPFO distress queries, inspects uploaded error screenshots, diagnoses statutory issues,
 // posts solution threads with verified corporatecompliance.in resources, and funnels leads to WhatsApp AI Bot (+91 98555 76034).
 
-require("dotenv").config();
 const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 const fs = require("fs");
 const https = require("https");
 const { chromium } = require("playwright");
@@ -85,50 +85,63 @@ function hasBeenProcessed(tracker, tweetId, userHandle) {
 
 /**
  * Evaluates whether a tweet describes a genuine EPFO problem / rejection
+ * Strictly filters out educators, CAs, lawyers, bloggers, thread-promoters, and news.
  */
-function scoreTweetLead(tweetText, hasMedia = false) {
-  if (!tweetText || typeof tweetText !== "string") return { isLead: false, score: 0 };
-  const lower = tweetText.toLowerCase();
+function scoreTweetLead(tweetText, userHandle = "", hasMedia = false) {
+  if (!tweetText || typeof tweetText !== "string") return { isLead: false, score: 0, reason: "EMPTY" };
+  const lowerText = tweetText.toLowerCase();
+  const lowerHandle = (userHandle || "").toLowerCase().replace("@", "");
 
-  // Exclude promotions, news broadcasters, government PR handles, or job circulars
-  if (/\b(recruitment|vacancy|admit card|sarkari result|breaking news|live updates|stock market|share price)\b/i.test(lower)) {
-    return { isLead: false, score: 0 };
+  // 1. Blocked Handles: Chartered Accountants, Advocates, Tax consultants, News, Portals, Media
+  if (/^(ca|cs|cma|adv|lawyer|tax|fin|consultant|news|media|portal|daily|times|express|update|samachar|bulletin|guide|academy|classes|tips)/i.test(lowerHandle)) {
+    return { isLead: false, score: 0, reason: "BLOCKED_HANDLE_PREFIX" };
+  }
+  if (/(akhilesh|sharma_ca|legal|consultancy|advisor|official|taxguru|taxmann|cleartax|moneycontrol|cnbc|livemint)/i.test(lowerHandle)) {
+    return { isLead: false, score: 0, reason: "BLOCKED_CREATOR_HANDLE" };
   }
 
-  const problemKeywords = [
-    { pattern: /\b(reject|rejected|rejection)\b/i, weight: 30 },
-    { pattern: /\b(stuck|pending|delay|delayed|holding|hold)\b/i, weight: 25 },
-    { pattern: /\b(error|failed|failure|issue|problem|bug)\b/i, weight: 20 },
-    { pattern: /\b(grievance|epfigms|complaint)\b/i, weight: 20 },
-    { pattern: /\b(form\s*19|form\s*10c|form\s*31|form\s*10d|form\s*13)\b/i, weight: 20 },
-    { pattern: /\b(joint\s*declaration|date\s*of\s*exit|doe|doj|overlap)\b/i, weight: 25 },
-    { pattern: /\b(uan|member\s*id|passbook|kyc|aadhaar|pan)\b/i, weight: 15 },
-    { pattern: /\b(help|please\s*help|solve|helpdesk|kindly)\b/i, weight: 15 },
-    { pattern: /@socialepfo/i, weight: 25 },
+  // 2. Promotional, Educational & Content Creator Narrative Patterns (Immediate Disqualification)
+  const promoPatterns = [
+    /\b(read\s*(more|here|full|thread)|link\s*in\s*bio|thread\s*🧵|🧵|\b\d+\/\d+\b|here\s*is\s*why|here\s*are\s*\d+|tips\s*to|how\s*to\s*(avoid|fix|prevent)|newsletter|subscribe|new\s*video|watch\s*full|check\s*out\s*my|detailed\s*guide|must\s*know|in\s*this\s*post|in\s*this\s*thread)\b/i,
+    /\b(you\s*left\s*your\s*job|if\s*you\s*are\s*facing|most\s*people\s*make\s*this\s*mistake|did\s*you\s*know|5\s*reasons|top\s*\d+\s*reasons)\b/i,
+    /\b(hire\s*us|contact\s*us\s*for|our\s*services|we\s*provide|dm\s*for\s*services|consulting\s*services|visit\s*our\s*website)\b/i,
+    /\b(breaking\s*news|supreme\s*court|delhi\s*high\s*court|circular\s*no|gazette|cabinet|minister|parliament|lok\s*sabha|rajya\s*sabha|press\s*release|interest\s*rate\s*hike|cbt\s*meeting)\b/i,
+    /\b(recruitment|vacancy|admit\s*card|sarkari\s*result|stock\s*market|share\s*price)\b/i
   ];
-
-  let score = 0;
-  const matchedClues = [];
-  for (const { pattern, weight } of problemKeywords) {
-    if (pattern.test(lower)) {
-      score += weight;
-      matchedClues.push(pattern.source);
+  for (const pat of promoPatterns) {
+    if (pat.test(lowerText)) {
+      return { isLead: false, score: 0, reason: "PROMOTIONAL_OR_EDUCATIONAL_CONTENT" };
     }
   }
 
-  // Personal distress signals
-  if (/\b(my|mera|meri|applied|submitted|request|sir|sirji|please)\b/i.test(lower)) {
-    score += 15;
+  // 3. Positive EPFO Reference
+  const hasEpfoReference = /\b(epfo|@socialepfo|@epfocompliance|pf|uan|member\s*id|passbook|joint\s*declaration|form\s*19|form\s*10c|form\s*31|form\s*13|form\s*10d)\b/i.test(lowerText);
+  if (!hasEpfoReference) {
+    return { isLead: false, score: 0, reason: "NO_EPFO_REFERENCE" };
   }
 
-  // Attached screenshot is a huge indicator of portal error / rejection slip
-  if (hasMedia) {
-    score += 25;
-    matchedClues.push("screenshot_attached");
+  // 4. Problem Action / Distress State
+  const hasProblemAction = /\b(applied|submitted|withdrew|transferred|filed|waiting|pending|under\s*process|stuck|rejected|rejection|failed|cancelled|deducted|stopped|hold|holding|delay|delayed|error|bug|issue|problem|fas\s*gaya|nahi\s*aaya|pareshan|ruk\s*gaya|kat\s*gaya|not\s*received|not\s*credited)\b/i.test(lowerText);
+  if (!hasProblemAction && !hasMedia) {
+    return { isLead: false, score: 0, reason: "NO_PROBLEM_ACTION" };
   }
 
-  const isLead = score >= 45;
-  return { isLead, score, matchedClues };
+  // 5. Personal Distress or First-Person Language (Real person talking about their own case)
+  const hasPersonalPronoun = /\b(my|i|i'm|i've|me|mine|mera|meri|mere|mujhe|maine|humara|apna|apni)\b/i.test(lowerText);
+  const hasPleaForHelp = /\b(help|please|plz|kindly|sir|kripya|madad|solve|resolution|grievance|complaint|ticket)\b/i.test(lowerText);
+
+  if (!hasPersonalPronoun && !hasPleaForHelp && !hasMedia) {
+    return { isLead: false, score: 0, reason: "LACKS_PERSONAL_DISTRESS_SIGNAL" };
+  }
+
+  let score = 50;
+  if (hasPersonalPronoun) score += 20;
+  if (hasPleaForHelp) score += 15;
+  if (hasMedia) score += 25;
+  if (/@socialepfo/i.test(lowerText)) score += 15;
+  if (/@epfocompliance/i.test(lowerText)) score += 30;
+
+  return { isLead: true, score, matchedClues: ["personal_distress_verified"] };
 }
 
 /**
@@ -146,45 +159,148 @@ function downloadImageBuffer(url) {
 }
 
 /**
+ * Strips any accidental tagging of official government handles (@socialepfo, etc.)
+ * to avoid spamming government departments or violating regulatory/platform guidelines.
+ */
+function sanitizeReplyText(text) {
+  if (!text || typeof text !== "string") return "";
+  return text
+    .replace(/@socialepfo\b/gi, "EPFO")
+    .replace(/@LabourMinistry\b/gi, "Labour Ministry")
+    .replace(/@PMOIndia\b/gi, "PMO")
+    .replace(/@MansukhMandviya\b/gi, "Hon'ble Minister")
+    .replace(/@PIB_India\b/gi, "PIB")
+    .trim();
+}
+
+/**
+ * Reads the full conversation thread at a tweet URL before replying
+ */
+async function readFullThreadContext(page, tweetUrl) {
+  try {
+    log(`📖 Inspecting full conversation thread at: ${tweetUrl}...`);
+    await page.goto(tweetUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
+    await page.waitForTimeout(2500);
+
+    const articles = await page.locator('article[data-testid="tweet"]').all();
+    if (articles.length === 0) return null;
+
+    const threadSnippets = [];
+    for (let i = 0; i < Math.min(articles.length, 5); i++) {
+      const art = articles[i];
+      const authorText = await art.locator('[data-testid="User-Name"]').first().innerText().catch(() => "");
+      const cleanAuthor = authorText.split("\n")[0] || "User";
+      const tweetBody = await art.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
+      if (tweetBody) {
+        threadSnippets.push(`${cleanAuthor}: ${tweetBody}`);
+      }
+    }
+    return threadSnippets.join("\n---\n");
+  } catch (err) {
+    log(`⚠️ Could not read full thread context: ${err.message}`);
+    return null;
+  }
+}
+
+/**
+ * Validates with Gemini whether the user is an actual distressed PF subscriber in need,
+ * rejecting CAs, educators, bloggers, news, promotional threads, or creators.
+ */
+async function verifyDistressedMemberWithGemini(fullThreadText, userHandle) {
+  if (!fullThreadText) return { isDistressedMember: false, reason: "EMPTY_THREAD" };
+
+  const prompt = `Analyze this X (Twitter) conversation thread involving user ${userHandle}:
+
+FULL THREAD CONTEXT:
+"""
+${fullThreadText.slice(0, 2500)}
+"""
+
+TASK:
+Determine whether ${userHandle} is a REAL, GENUINE DISTRESSED PF SUBSCRIBER / EMPLOYEE seeking personal help for their own stuck claim, rejection, passbook error, KYC mismatch, or grievance.
+
+STRICT DISQUALIFICATION (Mark isDistressedMember: false if ANY of these apply):
+1. The user is a Chartered Accountant (CA), Company Secretary (CS), advocate, tax consultant, financial advisor, or educator sharing general knowledge, guides, or tips to their audience.
+2. The user is promoting their own blog, YouTube video, newsletter, coaching, or services.
+3. The post is a news update, press release, political debate, satire, or general commentary without a specific personal case or claim.
+4. The user is explaining things to others ("You left your job...", "Tips for PF withdrawal...") rather than experiencing personal distress.
+
+STRICT QUALIFICATION (Mark isDistressedMember: true ONLY if):
+- A real person is reporting a personal problem with their own PF account (rejection, delay, portal glitch, passbook, transfer, joint declaration, employer default) and is distressed, complaining, or asking for help.
+
+Respond ONLY with valid JSON:
+{"isDistressedMember": true, "reason": "brief explanation", "issueSummary": "..."}
+OR
+{"isDistressedMember": false, "reason": "brief explanation"}`;
+
+  const modelsToTry = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+  for (const model of modelsToTry) {
+    try {
+      const aiModel = genAI.getGenerativeModel({
+        model,
+        generationConfig: { temperature: 0.1, maxOutputTokens: 250 }
+      });
+      const response = await aiModel.generateContent({ contents: [{ role: "user", parts: [{ text: prompt }] }] });
+      const rawText = response.response.text().trim();
+      const cleanJson = rawText.replace(/^```json\s*|```$/gi, "").trim();
+      const parsed = JSON.parse(cleanJson);
+      return {
+        isDistressedMember: !!parsed.isDistressedMember,
+        reason: parsed.reason || "Evaluated by AI",
+        issueSummary: parsed.issueSummary || ""
+      };
+    } catch (err) {
+      log(`⚠️ Gemini thread verification error: ${err.message}`);
+    }
+  }
+
+  return { isDistressedMember: true, reason: "FALLBACK_PASSED" };
+}
+
+/**
  * Uses Gemini AI + corporatecompliance.in Catalog to formulate an authoritative
  * solution-cum-advertisement 2-part tweet reply with direct WhatsApp link.
+ * Strictly enforces legal disclaimers and avoids government impersonation.
  */
-async function generateSolutionTweet(tweetLead, imageBuffer = null) {
+async function generateSolutionTweet(tweetLead, imageBuffer = null, fullThreadContext = "") {
   const { userHandle, tweetText, tweetUrl } = tweetLead;
-  const matchedResource = matchCorporateResource(tweetText, null, tweetLead.matchedClues?.join(" ") || "");
+  const combinedContext = `${tweetText} ${fullThreadContext}`;
+  const matchedResource = matchCorporateResource(combinedContext, null, tweetLead.matchedClues?.join(" ") || "");
   const resourceUrl = matchedResource?.url || "https://corporatecompliance.in/cases/create?ref=x_lead";
   const resourceTitle = matchedResource?.title || "EPFO Statutory Compliance & Resolution Guide";
 
   const modelsToTry = ["gemini-flash-lite-latest", "gemini-flash-latest"];
   const isMention = !!tweetLead.isDirectMention;
   const leadContextDesc = isMention
-    ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent assistance.`
-    : `A distressed PF member posted this tweet on X/Twitter:`;
+    ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent personal guidance.`
+    : `A distressed PF member posted this query on X/Twitter regarding their stuck claim/account:`;
 
   const prompt = `You are the Senior Statutory EPFO Advisor at CorporateCompliance (@EPFOCompliance).
 ${leadContextDesc}
 User: ${userHandle}
-Tweet Text: "${tweetText}"
-
+Tweet Content: "${tweetText}"
+${fullThreadContext ? `Full Thread Context:\n"""${fullThreadContext.slice(0, 1000)}"""\n` : ""}
 Our verified resource on this topic:
 Title: "${resourceTitle}"
 URL: ${resourceUrl}
 Our WhatsApp 1-on-1 Advisory Desk Link:
 ${WA_CONVERSION_LINK}
 
-CRITICAL RULES:
-1. Frame an authoritative, empathetic 2-part tweet response thread.
-2. TWEET 1 (Diagnosis & Free Statutory Insight):
+CRITICAL LEGAL, STATUTORY & REGULATORY SAFETY RULES (STRICT COMPLIANCE):
+1. ZERO GOVERNMENT IMPERSONATION: We are CorporateCompliance, an independent private consultancy and statutory advisory desk. Never claim to be EPFO officers or government representatives.
+2. NEVER TAG @socialepfo OR ANY GOVERNMENT HANDLES: Use the word "EPFO" only as a plain noun.
+3. NO FALSE GUARANTEES: Never promise guaranteed claim approvals or illegal bypasses. Only provide legitimate statutory advice under the EPF & MP Act, 1952, EPFO SOP 2024–2025, or Joint Declaration rules.
+4. TWEET 1 (Diagnosis & Statutory Step):
    - ${isMention ? `Start with "${userHandle} Hello! Thanks for reaching out to CorporateCompliance."` : `Start with "${userHandle} Hello!"`}
-   - Restate the exact root cause of their error/rejection under statutory rules (e.g. portal verification hold, employer joint declaration, KYC mismatch, EPFO Vishwas guidelines).
+   - Restate the exact root cause of their rejection/error under statutory rules (e.g. portal verification hold, employer joint declaration, KYC mismatch, ECR lag, Para 72).
    - Give 1 clear actionable step they or their employer must take.
    - Include the verified guide link: ${resourceUrl}
    - End with "(1/2)"
    - STRICT LIMIT: Total Tweet 1 length MUST BE UNDER 265 CHARACTERS.
-3. TWEET 2 (1-on-1 Consultation Invite & WhatsApp Funnel):
-   - Start with "${userHandle} If you need our certified EPFO specialist to audit your passbook & resolve this 1-on-1 end-to-end, connect directly with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)"
+5. TWEET 2 (1-on-1 Consultation Invite & WhatsApp Funnel + Mandatory Legal Disclaimer):
+   - Start with "${userHandle} For 1-on-1 passbook audit & case resolution, connect directly with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]"
    - STRICT LIMIT: Total Tweet 2 length MUST BE UNDER 275 CHARACTERS.
-4. Output ONLY valid JSON (no markdown formatting, no backticks) with fields:
+6. Output ONLY valid JSON (no markdown formatting, no backticks):
    {"tweet1": "...", "tweet2": "...", "diagnosisSummary": "..."}`;
 
   for (const model of modelsToTry) {
@@ -211,11 +327,16 @@ CRITICAL RULES:
       const parsed = JSON.parse(cleanJson);
 
       if (parsed.tweet1 && parsed.tweet2) {
-        // Enforce safety limits
-        let t1 = parsed.tweet1.trim();
-        let t2 = parsed.tweet2.trim();
-        if (t1.length > 275) t1 = t1.slice(0, 270) + "... (1/2)";
-        if (t2.length > 275) t2 = t2.slice(0, 270) + "... (2/2)";
+        let t1 = sanitizeReplyText(parsed.tweet1.trim());
+        let t2 = sanitizeReplyText(parsed.tweet2.trim());
+
+        // Ensure mandatory statutory disclaimer is present in tweet 2
+        if (!t2.includes("Not Affiliated") && !t2.includes("not affiliated")) {
+          t2 = t2.replace(/\s*\(2\/2\).*$/, "") + " (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]";
+        }
+
+        if (t1.length > 275) t1 = t1.slice(0, 268) + "... (1/2)";
+        if (t2.length > 275) t2 = t2.slice(0, 268) + "... (2/2)";
 
         return {
           tweet1: t1,
@@ -230,12 +351,12 @@ CRITICAL RULES:
   }
 
   // Robust deterministic fallback if Gemini fails
-  const t1 = `${userHandle} Hello! This EPFO portal/claim rejection typically triggers due to employer KYC mismatch or portal declaration holds. Verify your Joint Declaration & passbook audit steps here: ${resourceUrl} (1/2)`;
-  const t2 = `${userHandle} For 1-on-1 expert passbook audit & end-to-end resolution, chat with our specialist on WhatsApp: 📲 ${WA_CONVERSION_LINK} (2/2)`;
+  const t1 = `${userHandle} Hello! Under statutory EPFO rules, claim/portal rejections typically occur due to employer KYC mismatch or portal declaration holds. Verify your Joint Declaration & passbook audit steps: ${resourceUrl} (1/2)`;
+  const t2 = `${userHandle} For 1-on-1 expert passbook audit & case resolution, connect with our independent specialists on WhatsApp: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 
   return {
-    tweet1: t1.slice(0, 270),
-    tweet2: t2.slice(0, 275),
+    tweet1: sanitizeReplyText(t1).slice(0, 270),
+    tweet2: sanitizeReplyText(t2).slice(0, 275),
     diagnosisSummary: resourceTitle,
     resourceUrl
   };
@@ -265,14 +386,17 @@ async function postReplyToTweet(page, tweetLead, solution) {
   await textbox0.click({ force: true });
   await page.waitForTimeout(300);
 
+  const cleanTweet1 = sanitizeReplyText(solution.tweet1);
+  const cleanTweet2 = sanitizeReplyText(solution.tweet2);
+
   log(`✍️ Inserting Tweet 1 to ${userHandle}...`);
-  await page.keyboard.insertText(solution.tweet1);
+  await page.keyboard.insertText(cleanTweet1);
   await page.waitForTimeout(1000);
 
   // 3. Chain Tweet 2 via "Add post" button
   const addBtn = dialog.locator('button[data-testid="addButton"], button[aria-label="Add post"]').first();
   if (await addBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
-    log(`➕ Chaining Tweet 2 (1-on-1 Consultation Invite)...`);
+    log(`➕ Chaining Tweet 2 (1-on-1 Consultation Invite + Legal Disclaimer)...`);
     await addBtn.click({ force: true });
     await page.waitForTimeout(1500);
 
@@ -280,7 +404,7 @@ async function postReplyToTweet(page, tweetLead, solution) {
     if (await textbox1.isVisible({ timeout: 5000 }).catch(() => false)) {
       await textbox1.click({ force: true });
       await page.waitForTimeout(300);
-      await page.keyboard.insertText(solution.tweet2);
+      await page.keyboard.insertText(cleanTweet2);
       await page.waitForTimeout(1000);
     }
   }
@@ -389,6 +513,25 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
           log(`📝 Content: "${tweetText.replace(/\n/g, " ").slice(0, 150)}..."`);
           if (photoUrl) log(`📸 Error Screenshot Attached: ${photoUrl}`);
 
+          // 1. Initial quick screening for spam / blocked handles / promo posts
+          const initialScore = scoreTweetLead(tweetText, userHandle, hasPhoto);
+          if (initialScore.reason === "BLOCKED_HANDLE_PREFIX" || initialScore.reason === "BLOCKED_CREATOR_HANDLE" || initialScore.reason === "PROMOTIONAL_OR_EDUCATIONAL_CONTENT") {
+            log(`🚫 [TAG-FILTER] Tagged user ${userHandle} skipped (Reason: ${initialScore.reason}).`);
+            tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
+            saveTracker(tracker);
+            continue;
+          }
+
+          // 2. Read full conversation thread context before answering
+          const fullThreadContext = await readFullThreadContext(page, tweetUrl);
+          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext || tweetText, userHandle);
+          if (!verifyRes.isDistressedMember) {
+            log(`🚫 [THREAD-VERIFICATION] Tagged user ${userHandle} disqualified (Reason: ${verifyRes.reason}). Skipping reply.`);
+            tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
+            saveTracker(tracker);
+            continue;
+          }
+
           let imageBuffer = null;
           if (photoUrl) {
             imageBuffer = await downloadImageBuffer(photoUrl);
@@ -403,8 +546,8 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
             isDirectMention: true
           };
 
-          log(`🤖 Generating immediate statutory reply for tagged user ${userHandle}...`);
-          const solution = await generateSolutionTweet(tweetLead, imageBuffer);
+          log(`🤖 Generating statutory reply for verified distressed subscriber ${userHandle}...`);
+          const solution = await generateSolutionTweet(tweetLead, imageBuffer, fullThreadContext || tweetText);
 
           log(`💬 Tweet 1: ${solution.tweet1}`);
           log(`💬 Tweet 2: ${solution.tweet2}`);
@@ -597,13 +740,27 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
             photoUrl = await photoImg.getAttribute("src").catch(() => null);
           }
 
-          // Score lead
-          const { isLead, score, matchedClues } = scoreTweetLead(tweetText, hasPhoto);
-          if (!isLead) continue;
+          // Score lead with strict anti-promoter/educator filtering
+          const { isLead, score, matchedClues, reason } = scoreTweetLead(tweetText, userHandle, hasPhoto);
+          if (!isLead) {
+            continue;
+          }
 
-          log(`🎯 High-Value Lead Detected! [Score: ${score}] User: ${userHandle}`);
+          log(`🎯 High-Value Lead Candidate Detected! [Score: ${score}] User: ${userHandle}`);
           log(`📝 Tweet: "${tweetText.replace(/\n/g, " ").slice(0, 120)}..."`);
           if (photoUrl) log(`📸 Error Screenshot Attached: ${photoUrl}`);
+
+          // Deep Validation: Read the full conversation thread before drafting or replying
+          const fullThreadContext = await readFullThreadContext(page, tweetUrl);
+          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext || tweetText, userHandle);
+          if (!verifyRes.isDistressedMember) {
+            log(`🚫 [THREAD-FILTER] ${userHandle} disqualified after full thread inspection (Reason: ${verifyRes.reason}). Skipping.`);
+            tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
+            saveTracker(tracker);
+            continue;
+          }
+
+          log(`✅ Verified Distressed Subscriber: ${userHandle} (Issue: ${verifyRes.issueSummary || "Personal PF distress"})`);
 
           // Download image buffer if available
           let imageBuffer = null;
@@ -611,9 +768,9 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
             imageBuffer = await downloadImageBuffer(photoUrl);
           }
 
-          // Formulate AI Solution
+          // Formulate AI Solution with strict legal safeguards & statutory references
           const tweetLead = { tweetId, tweetUrl, userHandle, tweetText, matchedClues };
-          const solution = await generateSolutionTweet(tweetLead, imageBuffer);
+          const solution = await generateSolutionTweet(tweetLead, imageBuffer, fullThreadContext || tweetText);
           log(`💡 Formulated Solution: "${solution.diagnosisSummary}"`);
           log(`💬 Tweet 1: ${solution.tweet1}`);
           log(`💬 Tweet 2: ${solution.tweet2}`);
