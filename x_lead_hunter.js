@@ -50,15 +50,23 @@ function log(msg) {
 function loadTracker() {
   if (fs.existsSync(TRACKER_FILE)) {
     try {
-      return JSON.parse(fs.readFileSync(TRACKER_FILE, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(TRACKER_FILE, "utf8"));
+      if (!parsed.repliedTweets) parsed.repliedTweets = {};
+      if (!parsed.repliedUsers) parsed.repliedUsers = {};
+      if (!parsed.repliedDMs) parsed.repliedDMs = {};
+      if (!parsed.followUpCounts) parsed.followUpCounts = {};
+      if (!Array.isArray(parsed.convertedLeads)) parsed.convertedLeads = [];
+      return parsed;
     } catch (_) {}
   }
   return {
-    version: "1.0.0",
+    version: "1.1.0",
     lastRunAt: null,
     totalLeadsContacted: 0,
     repliedTweets: {}, // tweetId -> { userHandle, tweetUrl, repliedAt, headline }
     repliedUsers: {},  // userHandle -> lastRepliedAt
+    repliedDMs: {},    // dmConversationKey -> { lastMsgFingerprint, repliedAt, userHandle }
+    followUpCounts: {}, // userHandle -> { count, lastAt }
     convertedLeads: []
   };
 }
@@ -72,16 +80,26 @@ function saveTracker(tracker) {
 }
 
 /**
- * Checks if tweet or user was recently contacted to avoid duplicate replies or spam
+ * Checks if tweet or user was recently contacted to avoid duplicate replies or spam.
+ * If isFollowUp is true (user replied to our older comment), we ONLY block if this exact
+ * reply tweetId was already answered or if follow-ups exceeded 3 in 72h.
  */
-function hasBeenProcessed(tracker, tweetId, userHandle) {
-  if (tracker.repliedTweets[tweetId]) return true;
+function hasBeenProcessed(tracker, tweetId, userHandle, { isFollowUp = false } = {}) {
+  if (tweetId && tracker.repliedTweets?.[tweetId]) return true;
   if (userHandle) {
     const cleanHandle = userHandle.toLowerCase().replace("@", "");
-    const lastTime = tracker.repliedUsers[cleanHandle];
+    if (isFollowUp) {
+      const fu = tracker.followUpCounts?.[cleanHandle];
+      if (fu && fu.lastAt) {
+        const elapsedHours = (Date.now() - new Date(fu.lastAt).getTime()) / (1000 * 60 * 60);
+        if (elapsedHours < 72 && (fu.count || 0) >= 3) return true;
+      }
+      return false;
+    }
+    const lastTime = tracker.repliedUsers?.[cleanHandle];
     if (lastTime) {
       const elapsedHours = (Date.now() - new Date(lastTime).getTime()) / (1000 * 60 * 60);
-      if (elapsedHours < 72) return true; // Do not reply to same user within 72 hours
+      if (elapsedHours < 72) return true; // Do not cold-reply to same user within 72 hours
     }
   }
   return false;
@@ -100,7 +118,7 @@ function scoreTweetLead(tweetText, userHandle = "", hasMedia = false) {
   if (/^(ca|cs|cma|adv|lawyer|tax|fin|consultant|news|media|portal|daily|times|express|update|samachar|bulletin|guide|academy|classes|tips)/i.test(lowerHandle)) {
     return { isLead: false, score: 0, reason: "BLOCKED_HANDLE_PREFIX" };
   }
-  if (/(akhilesh|sharma_ca|legal|consultancy|advisor|official|taxguru|taxmann|cleartax|moneycontrol|cnbc|livemint)/i.test(lowerHandle)) {
+  if (/(akhilesh|sharma_ca|legal|consultancy|advisor|officialepfo|socialepfo|epfo_|_epfo|official|taxguru|taxmann|cleartax|moneycontrol|cnbc|livemint)/i.test(lowerHandle)) {
     return { isLead: false, score: 0, reason: "BLOCKED_CREATOR_HANDLE" };
   }
 
@@ -438,9 +456,12 @@ async function generateSolutionTweet(tweetLead, imageInput = null, fullThreadCon
   // Use higher-accuracy Gemini model first, then fallback to lite
   const modelsToTry = ["gemini-flash-latest", "gemini-flash-lite-latest"];
   const isMention = !!tweetLead.isDirectMention;
-  const leadContextDesc = isMention
-    ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent personal guidance.`
-    : `A distressed PF member posted this query on X/Twitter regarding their stuck claim/account:`;
+  const isFollowUp = !!tweetLead.isFollowUp;
+  const leadContextDesc = isFollowUp
+    ? `FOLLOW-UP REPLY: This user replied to an earlier comment from @EPFOCompliance in this thread. Read our earlier comment and their new reply carefully, answer their specific follow-up accurately using EPFO Intelligence, and invite them to our WhatsApp AI Bot for 1-on-1 case resolution.`
+    : isMention
+      ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent personal guidance.`
+      : `A distressed PF member posted this query on X/Twitter regarding their stuck claim/account:`;
 
   const prompt = `You are the Senior Statutory EPFO Advisor at CorporateCompliance (@EPFOCompliance).
 Take time to read the ENTIRE thread context, any attached screenshots, and the EPFO Intelligence statutory analysis carefully before drafting the reply.
@@ -545,6 +566,26 @@ async function postReplyToTweet(page, tweetLead, solution) {
   await page.goto(tweetUrl, { waitUntil: "domcontentloaded", timeout: 40000 });
   await page.waitForTimeout(3000);
 
+  // Safety guard: Verify @EPFOCompliance has NOT already replied after this exact tweetId
+  try {
+    const articles = await page.locator('article[data-testid="tweet"]').all();
+    let seenTarget = false;
+    for (const art of articles) {
+      const link = await art.locator('a[href*="/status/"]').first().getAttribute("href").catch(() => "");
+      if (tweetId && link && link.includes(`/status/${tweetId}`)) {
+        seenTarget = true;
+        continue;
+      }
+      if (seenTarget) {
+        const uText = await art.locator('[data-testid="User-Name"]').first().innerText().catch(() => "");
+        if (/@epfocompliance\b/i.test(uText)) {
+          log(`🛡️ [DUPLICATE-GUARD] @EPFOCompliance already replied on tweet ${tweetId}. Skipping duplicate reply.`);
+          return false;
+        }
+      }
+    }
+  } catch (_) {}
+
   // 1. Locate reply button on the main tweet
   const replyBtn = page.locator('button[data-testid="reply"]').first();
   await replyBtn.waitFor({ state: "visible", timeout: 15000 });
@@ -621,38 +662,39 @@ async function postReplyToTweet(page, tweetLead, solution) {
 }
 
 /**
- * Scans notifications/mentions and live search for direct tags to @EPFOCompliance,
- * diagnosing their statutory issue immediately and replying without delay.
+ * Scans notifications, mentions, and live search for:
+ * 1) Replies to our older comments (follow-ups based on thread context)
+ * 2) Direct tags/mentions to @EPFOCompliance
+ * Never comments twice on the same tweetId.
  */
 async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) {
   let mentionsContacted = 0;
   const mentionUrls = [
     "https://x.com/notifications/mentions",
+    "https://x.com/notifications",
     `https://x.com/search?q=${encodeURIComponent(OUR_TWITTER_HANDLE)}&f=live`
   ];
 
-  log(`🔔 Checking for direct tags & mentions directed at ${OUR_TWITTER_HANDLE}...`);
+  log(`🔔 Checking for replies to our comments, tags & mentions directed at ${OUR_TWITTER_HANDLE}...`);
 
   for (const targetUrl of mentionUrls) {
     if (mentionsContacted >= maxMentions) break;
-    log(`🔎 Inspecting mentions channel: ${targetUrl}...`);
+    log(`🔎 Inspecting channel: ${targetUrl}...`);
 
     try {
       await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
       await page.waitForTimeout(3000);
 
-      // Scroll gently to ensure fresh items load
       await page.mouse.wheel(0, 600);
       await page.waitForTimeout(1500);
 
+      // Collect candidate items into plain JS array BEFORE navigating away to read threads
       const articles = await page.locator('article[data-testid="tweet"]').all();
-      log(`📋 Discovered ${articles.length} potential mention/tweet items.`);
-
+      const candidates = [];
       for (const article of articles) {
-        if (mentionsContacted >= maxMentions) break;
         try {
           const statusLinkEl = article.locator('a[href*="/status/"]').first();
-          if (!await statusLinkEl.isVisible({ timeout: 1000 }).catch(() => false)) continue;
+          if (!await statusLinkEl.isVisible({ timeout: 600 }).catch(() => false)) continue;
 
           const href = await statusLinkEl.getAttribute("href");
           const statusMatch = href ? href.match(/\/status\/(\d+)/) : null;
@@ -665,49 +707,76 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
           const userHandle = handleMatch ? `@${handleMatch[1]}` : null;
 
           if (!userHandle || userHandle.toLowerCase() === OUR_TWITTER_HANDLE.toLowerCase()) {
-            continue; // Skip our own tweets
-          }
-
-          if (hasBeenProcessed(tracker, tweetId, userHandle)) {
-            continue; // Already processed
+            continue;
           }
 
           const tweetText = await article.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
           if (!tweetText || tweetText.trim().length === 0) continue;
 
-          // Check for attached screenshot
           const photoImg = article.locator('[data-testid="tweetPhoto"] img').first();
-          const hasPhoto = await photoImg.isVisible({ timeout: 500 }).catch(() => false);
-          let photoUrl = null;
-          if (hasPhoto) {
-            photoUrl = await photoImg.getAttribute("src").catch(() => null);
+          const hasPhoto = await photoImg.isVisible({ timeout: 400 }).catch(() => false);
+          const photoUrl = hasPhoto ? await photoImg.getAttribute("src").catch(() => null) : null;
+
+          // Detect if this notification item is a reply to our handle
+          const cardFullText = await article.innerText().catch(() => "");
+          const isFollowUpCandidate = /Replying to[\s\S]*@EPFOCompliance/i.test(cardFullText) || targetUrl.endsWith("/notifications");
+
+          candidates.push({ tweetId, tweetUrl, userHandle, tweetText, hasPhoto, photoUrl, isFollowUpCandidate });
+        } catch (_) {}
+      }
+
+      log(`📋 Discovered ${candidates.length} candidate mention/reply item(s).`);
+
+      for (const item of candidates) {
+        if (mentionsContacted >= maxMentions) break;
+        const { tweetId, tweetUrl, userHandle, tweetText, hasPhoto, photoUrl, isFollowUpCandidate } = item;
+        const cleanHandle = userHandle.toLowerCase().replace("@", "");
+
+        try {
+          // Strict ID dedupe: NEVER comment twice on the exact same tweetId
+          if (tracker.repliedTweets?.[tweetId]) {
+            continue;
           }
 
-          log(`⚡ DIRECT TAG/MENTION DETECTED from ${userHandle}!`);
-          log(`📝 Content: "${tweetText.replace(/\n/g, " ").slice(0, 150)}..."`);
-          if (photoUrl) log(`📸 Error Screenshot Attached: ${photoUrl}`);
+          // Check user cooldown vs follow-up allowance
+          const isKnownUser = Boolean(tracker.repliedUsers?.[cleanHandle]);
+          const allowFollowUp = isFollowUpCandidate || isKnownUser;
+          if (hasBeenProcessed(tracker, tweetId, userHandle, { isFollowUp: allowFollowUp })) {
+            continue;
+          }
 
-          // 1. Initial quick screening for spam / blocked handles / promo posts
+          // Quick spam / blocked handle filter
           const initialScore = scoreTweetLead(tweetText, userHandle, hasPhoto);
           if (initialScore.reason === "BLOCKED_HANDLE_PREFIX" || initialScore.reason === "BLOCKED_CREATOR_HANDLE" || initialScore.reason === "PROMOTIONAL_OR_EDUCATIONAL_CONTENT") {
-            log(`🚫 [TAG-FILTER] Tagged user ${userHandle} skipped (Reason: ${initialScore.reason}).`);
-            tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
+            log(`🚫 [TAG-FILTER] User ${userHandle} skipped (Reason: ${initialScore.reason}).`);
+            tracker.repliedUsers[cleanHandle] = new Date().toISOString();
             saveTracker(tracker);
             continue;
           }
 
-          // 2. Read full conversation thread context & all thread screenshots before answering
+          // Read full thread context & screenshots BEFORE deciding/replying
           const threadData = await readFullThreadContext(page, tweetUrl);
           const fullThreadContext = threadData?.threadText || tweetText;
           const fullTargetText = threadData?.targetTweetFullText || tweetText;
 
-          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext, userHandle);
-          if (!verifyRes.isDistressedMember) {
-            log(`🚫 [THREAD-VERIFICATION] Tagged user ${userHandle} disqualified (Reason: ${verifyRes.reason}). Skipping reply.`);
-            tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
-            saveTracker(tracker);
+          // Confirm whether @EPFOCompliance actually participated earlier in this thread
+          const isFollowUp = /@epfocompliance\b/i.test(fullThreadContext.split("[TARGET TWEET]")[0] || "");
+          if (isKnownUser && !isFollowUp) {
+            // Not a reply to our older comment, respect 72h cold-outreach cooldown
             continue;
           }
+
+          if (!isFollowUp) {
+            const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext, userHandle);
+            if (!verifyRes.isDistressedMember) {
+              log(`🚫 [THREAD-VERIFICATION] User ${userHandle} disqualified (Reason: ${verifyRes.reason}). Skipping.`);
+              tracker.repliedUsers[cleanHandle] = new Date().toISOString();
+              saveTracker(tracker);
+              continue;
+            }
+          }
+
+          log(`⚡ ${isFollowUp ? "FOLLOW-UP REPLY" : "DIRECT MENTION/TAG"} detected from ${userHandle} (tweet ${tweetId})`);
 
           const allPhotoUrls = [...new Set([photoUrl, ...(threadData?.imageUrls || [])].filter(Boolean))].slice(0, 3);
           const imageBuffers = [];
@@ -721,35 +790,42 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
             tweetUrl,
             userHandle,
             tweetText: fullTargetText,
-            matchedClues: ["@EPFOCompliance_direct_tag"],
-            isDirectMention: true
+            matchedClues: [isFollowUp ? "@EPFOCompliance_followup" : "@EPFOCompliance_direct_tag"],
+            isDirectMention: true,
+            isFollowUp
           };
 
-          log(`🤖 Generating statutory reply via EPFO Intelligence + Gemini for ${userHandle}...`);
+          log(`🤖 Generating ${isFollowUp ? "follow-up" : "statutory"} reply via EPFO Intelligence + Gemini for ${userHandle}...`);
           const solution = await generateSolutionTweet(tweetLead, imageBuffers, fullThreadContext);
 
           log(`💬 Tweet 1: ${solution.tweet1}`);
           log(`💬 Tweet 2: ${solution.tweet2}`);
 
-          await postReplyToTweet(page, tweetLead, solution);
+          const posted = await postReplyToTweet(page, tweetLead, solution);
 
           tracker.repliedTweets[tweetId] = {
             userHandle,
             tweetUrl,
             repliedAt: new Date().toISOString(),
             isDirectMention: true,
+            isFollowUp,
             diagnosisSummary: solution.diagnosisSummary,
             resourceUrl: solution.resourceUrl
           };
-          tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
-          tracker.totalLeadsContacted++;
-          mentionsContacted++;
+          tracker.repliedUsers[cleanHandle] = new Date().toISOString();
+          if (isFollowUp) {
+            const prev = tracker.followUpCounts?.[cleanHandle]?.count || 0;
+            tracker.followUpCounts[cleanHandle] = { count: prev + 1, lastAt: new Date().toISOString() };
+          }
+          if (posted !== false) {
+            tracker.totalLeadsContacted++;
+            mentionsContacted++;
+            log(`✅ ${isFollowUp ? "Follow-up" : "Mention"} reply delivered to ${userHandle}!`);
+          }
           saveTracker(tracker);
-
-          log(`✅ Instant reply delivered to tagged user ${userHandle} without delay!`);
           await page.waitForTimeout(4000);
         } catch (itemErr) {
-          log(`⚠️ Error processing mention item: ${itemErr.message}`);
+          log(`⚠️ Error processing mention/follow-up item: ${itemErr.message}`);
         }
       }
     } catch (urlErr) {
@@ -758,6 +834,146 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
   }
 
   return { mentionsContacted };
+}
+
+/**
+ * Generates an accurate, helpful X Direct Message reply using EPFO Intelligence + Gemini,
+ * guiding the user smoothly to the WhatsApp AI Bot for 1-on-1 conversion & resolution.
+ */
+async function generateDmReply(dmContext, senderName = "Friend") {
+  const epfoIntel = await fetchEpfoIntelligence(dmContext);
+  const modelsToTry = ["gemini-flash-latest", "gemini-flash-lite-latest"];
+
+  const prompt = `You are the Senior Statutory EPFO Advisor at CorporateCompliance (@EPFOCompliance) replying to a Twitter/X Direct Message (DM).
+
+Sender: ${senderName}
+DM Conversation History:
+"""
+${dmContext.slice(0, 3000)}
+"""
+
+${epfoIntel ? `EPFO INTELLIGENCE SYSTEM ANALYSIS:\n"""\n${epfoIntel.slice(0, 3500)}\n"""\n` : ""}
+
+Our WhatsApp AI Bot & 1-on-1 Advisory Desk Link:
+${WA_CONVERSION_LINK}
+
+TASK:
+1. Answer their exact EPFO question/issue accurately and politely in 2-4 crisp sentences based on the DM context & EPFO Intelligence.
+2. Attract & guide them to our WhatsApp AI Bot (${WA_CONVERSION_LINK}) where our AI & EPFO specialist desk can inspect their passbook/error screenshots 1-on-1 and resolve the case end-to-end.
+3. Never claim to be EPFO or government; include a brief note: "[Independent Advisory Desk — Not Affiliated with EPFO/Govt]".
+4. Keep the total DM concise (under 700 characters) and friendly. Output plain text only.`;
+
+  for (const model of modelsToTry) {
+    try {
+      const aiModel = genAI.getGenerativeModel({
+        model,
+        generationConfig: { temperature: 0.2, maxOutputTokens: 400 }
+      });
+      const response = await aiModel.generateContent({ contents: [{ role: "user", parts: [{ text: prompt }] }] });
+      const reply = sanitizeReplyText(response.response.text().trim());
+      if (reply && reply.length > 20) {
+        if (!reply.includes("wa.me/")) {
+          return `${reply}\n\n📲 Chat 1-on-1 with our WhatsApp Advisory AI Bot for instant case review: ${WA_CONVERSION_LINK}\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+        }
+        return reply;
+      }
+    } catch (err) {
+      log(`⚠️ Gemini DM generation error (${model}): ${err.message}`);
+    }
+  }
+
+  return `Hello ${senderName}! Thank you for reaching out to CorporateCompliance. To get an accurate 1-on-1 audit of your EPFO passbook, claim status, or error screenshot, please message our WhatsApp Advisory AI Bot directly: 📲 ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+}
+
+/**
+ * Checks Twitter/X Direct Messages (https://x.com/messages) and replies to unread/unanswered DMs,
+ * funneling leads to the WhatsApp AI Bot.
+ */
+async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
+  let dmsReplied = 0;
+  log(`✉️ Checking Twitter/X Direct Messages (https://x.com/messages)...`);
+
+  try {
+    await page.goto("https://x.com/messages", { waitUntil: "domcontentloaded", timeout: 35000 });
+    await page.waitForTimeout(3500);
+
+    const convRows = await page.locator('[data-testid="conversation"]').all();
+    log(`📬 Found ${convRows.length} DM conversation(s).`);
+
+    for (let i = 0; i < Math.min(convRows.length, 10); i++) {
+      if (dmsReplied >= maxDMs) break;
+      try {
+        const row = page.locator('[data-testid="conversation"]').nth(i);
+        if (!await row.isVisible({ timeout: 1000 }).catch(() => false)) continue;
+
+        const rowText = await row.innerText().catch(() => "");
+        const convKey = rowText.split("\n")[0]?.trim() || `dm_${i}`;
+        if (!convKey || /messages|search/i.test(convKey)) continue;
+
+        await row.click({ force: true });
+        await page.waitForTimeout(2000);
+
+        const entries = await page.locator('[data-testid="messageEntry"]').all();
+        if (!entries.length) continue;
+
+        const recentMsgs = [];
+        for (const entry of entries.slice(-8)) {
+          const txt = await entry.innerText().catch(() => "");
+          if (txt && txt.trim()) recentMsgs.push(txt.trim());
+        }
+        if (!recentMsgs.length) continue;
+
+        const lastMsg = recentMsgs[recentMsgs.length - 1];
+        // Skip if the last message was already sent by our bot (contains our WhatsApp link or disclaimer)
+        if (lastMsg.includes(WA_PHONE) || lastMsg.includes("Not Affiliated with EPFO") || lastMsg.includes("CorporateCompliance")) {
+          continue;
+        }
+
+        const fingerprint = `${convKey}::${lastMsg.slice(0, 120)}`;
+        if (tracker.repliedDMs?.[convKey]?.lastMsgFingerprint === fingerprint) {
+          continue;
+        }
+
+        log(`📩 New/unanswered DM from "${convKey}": "${lastMsg.replace(/\n/g, " ").slice(0, 100)}..."`);
+        const dmReply = await generateDmReply(recentMsgs.join("\n---\n"), convKey);
+
+        const composer = page.locator('[data-testid="dmComposerTextInput"]').first();
+        if (!await composer.isVisible({ timeout: 3000 }).catch(() => false)) {
+          log(`⚠️ DM composer not visible for "${convKey}" (might be restricted). Skipping.`);
+          continue;
+        }
+
+        await composer.click({ force: true });
+        await page.waitForTimeout(300);
+        await page.keyboard.insertText(dmReply);
+        await page.waitForTimeout(800);
+
+        const sendBtn = page.locator('[data-testid="dmComposerSendButton"]').first();
+        if (await sendBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await sendBtn.click({ force: true });
+        } else {
+          await page.keyboard.press("Enter");
+        }
+        await page.waitForTimeout(2000);
+
+        tracker.repliedDMs[convKey] = {
+          lastMsgFingerprint: fingerprint,
+          repliedAt: new Date().toISOString(),
+          userHandle: convKey
+        };
+        tracker.totalLeadsContacted++;
+        dmsReplied++;
+        saveTracker(tracker);
+        log(`✅ Replied to DM from "${convKey}" and funneled to WhatsApp AI Bot!`);
+      } catch (dmErr) {
+        log(`⚠️ Error processing DM conversation #${i}: ${dmErr.message}`);
+      }
+    }
+  } catch (err) {
+    log(`⚠️ Could not check Twitter DMs: ${err.message}`);
+  }
+
+  return { dmsReplied };
 }
 
 /**
@@ -802,7 +1018,12 @@ async function runMentionCheckOnce({ maxMentions = 5 } = {}) {
     }
 
     const res = await checkAndReplyToMentions(page, tracker, { maxMentions });
-    return { success: true, mentionsContacted: res.mentionsContacted };
+    const dmRes = await checkAndReplyToDMs(page, tracker, { maxDMs: 5 });
+    return {
+      success: true,
+      mentionsContacted: res.mentionsContacted || 0,
+      dmsReplied: dmRes.dmsReplied || 0
+    };
   } catch (err) {
     log(`❌ Error in runMentionCheckOnce: ${err.message}`);
     return { success: false, error: err.message };
@@ -857,10 +1078,14 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
     }
     log("✅ Authenticated as @EPFOCompliance.");
 
-    // 2. Priority Step: Check direct mentions and tags first
-    log("🔔 Step 1: Checking for direct tags & mentions to @EPFOCompliance...");
+    // 2. Priority Step: Check replies to our older comments, direct mentions/tags, and DMs first
+    log("🔔 Step 1: Checking replies to our comments, direct tags & mentions to @EPFOCompliance...");
     const mentionRes = await checkAndReplyToMentions(page, tracker, { maxMentions: 5 });
     leadsContactedThisRun += (mentionRes.mentionsContacted || 0);
+
+    log("✉️ Step 1b: Checking Twitter/X Direct Messages (DMs)...");
+    const dmRes = await checkAndReplyToDMs(page, tracker, { maxDMs: 5 });
+    leadsContactedThisRun += (dmRes.dmsReplied || 0);
 
     // 3. Iterate through search queries
     for (const query of SEARCH_QUERIES) {
@@ -877,16 +1102,13 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
         await page.waitForTimeout(1500);
       }
 
+      // Collect candidate tweets into plain JS array BEFORE navigating away to read threads
       const tweetArticles = await page.locator('article[data-testid="tweet"]').all();
-      log(`📋 Discovered ${tweetArticles.length} tweets on stream. Evaluating for EPFO distress...`);
-
+      const searchCandidates = [];
       for (const article of tweetArticles) {
-        if (leadsContactedThisRun >= maxLeads) break;
-
         try {
-          // Extract Status Link & ID
           const statusLinkEl = article.locator('a[href*="/status/"]').first();
-          if (!await statusLinkEl.isVisible({ timeout: 1000 }).catch(() => false)) continue;
+          if (!await statusLinkEl.isVisible({ timeout: 800 }).catch(() => false)) continue;
 
           const href = await statusLinkEl.getAttribute("href");
           const statusMatch = href ? href.match(/\/status\/(\d+)/) : null;
@@ -894,33 +1116,38 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
           const tweetId = statusMatch[1];
           const tweetUrl = `https://x.com${href.split("?")[0]}`;
 
-          // Extract User Handle
           const userText = await article.locator('[data-testid="User-Name"]').first().innerText().catch(() => "");
           const handleMatch = userText.match(/@([a-zA-Z0-9_]+)/);
           const userHandle = handleMatch ? `@${handleMatch[1]}` : null;
 
           if (!userHandle || userHandle.toLowerCase() === OUR_TWITTER_HANDLE.toLowerCase()) {
-            continue; // Skip our own tweets
+            continue;
           }
 
+          const tweetText = await article.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
+          if (!tweetText || tweetText.length < 15) continue;
+
+          const photoImg = article.locator('[data-testid="tweetPhoto"] img').first();
+          const hasPhoto = await photoImg.isVisible({ timeout: 400 }).catch(() => false);
+          const photoUrl = hasPhoto ? await photoImg.getAttribute("src").catch(() => null) : null;
+
+          searchCandidates.push({ tweetId, tweetUrl, userHandle, tweetText, hasPhoto, photoUrl });
+        } catch (_) {}
+      }
+
+      log(`📋 Discovered ${searchCandidates.length} tweets on stream. Evaluating for EPFO distress...`);
+
+      for (const cand of searchCandidates) {
+        if (leadsContactedThisRun >= maxLeads) break;
+        const { tweetId, tweetUrl, userHandle, tweetText, hasPhoto, photoUrl } = cand;
+
+        try {
           if (hasBeenProcessed(tracker, tweetId, userHandle)) {
             continue; // Already processed
           }
 
-          // Extract Tweet Text
-          const tweetText = await article.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
-          if (!tweetText || tweetText.length < 15) continue;
-
-          // Check for attached Screenshot / Photo
-          const photoImg = article.locator('[data-testid="tweetPhoto"] img').first();
-          const hasPhoto = await photoImg.isVisible({ timeout: 500 }).catch(() => false);
-          let photoUrl = null;
-          if (hasPhoto) {
-            photoUrl = await photoImg.getAttribute("src").catch(() => null);
-          }
-
           // Score lead with strict anti-promoter/educator filtering
-          const { isLead, score, matchedClues, reason } = scoreTweetLead(tweetText, userHandle, hasPhoto);
+          const { isLead, score, matchedClues } = scoreTweetLead(tweetText, userHandle, hasPhoto);
           if (!isLead) {
             continue;
           }
@@ -960,9 +1187,9 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
           log(`💬 Tweet 2: ${solution.tweet2}`);
 
           // Post Reply
-          await postReplyToTweet(page, tweetLead, solution);
+          const posted = await postReplyToTweet(page, tweetLead, solution);
 
-          // Update tracker
+          // Update tracker (always mark tweetId so we never re-evaluate or double-comment)
           tracker.repliedTweets[tweetId] = {
             userHandle,
             tweetUrl,
@@ -971,8 +1198,10 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
             resourceUrl: solution.resourceUrl
           };
           tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
-          tracker.totalLeadsContacted++;
-          leadsContactedThisRun++;
+          if (posted !== false) {
+            tracker.totalLeadsContacted++;
+            leadsContactedThisRun++;
+          }
           saveTracker(tracker);
 
           // Human-like delay between replies (7–12 seconds)
@@ -1001,8 +1230,10 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
 module.exports = {
   huntAndResolveEpfoLeads,
   checkAndReplyToMentions,
+  checkAndReplyToDMs,
   runMentionCheckOnce,
   generateSolutionTweet,
+  generateDmReply,
   fetchEpfoIntelligence,
   scoreTweetLead,
   hasBeenProcessed,

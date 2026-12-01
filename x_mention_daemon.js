@@ -11,14 +11,39 @@ const { runMentionCheckOnce, huntAndResolveEpfoLeads, OUR_TWITTER_HANDLE } = req
 
 const LOG_FILE = path.join(__dirname, "x_mention_daemon.log");
 const LOCK_FILE = path.join(__dirname, "daily_runner.lock");
-const POLL_INTERVAL_MS = 2 * 60 * 1000; // Check mentions every 2 minutes
-const OFFLINE_CHECK_MS = 10 * 1000;     // Poll every 10s when waiting for internet
-const DAILY_HUNT_INTERVAL_MS = 6 * 60 * 60 * 1000; // Trigger broad lead hunt every 6 hours
+// Active window: 08:00 AM to 10:00 PM (22:00) IST -> 14 hours/day
+const ACTIVE_START_HOUR_IST = 8;
+const ACTIVE_END_HOUR_IST = 22;
+// Check 6 times daily (between 4 and 7 times) = every 2h 15m during active hours
+const CHECK_INTERVAL_MS = 135 * 60 * 1000;
+const SLEEP_POLL_MS = 5 * 60 * 1000;       // Light check every 5m to detect 08:00 AM / interval
+const OFFLINE_CHECK_MS = 15 * 1000;        // Poll every 15s when waiting for internet
 
 let isRunning = true;
 let isOffline = false;
 let isProcessing = false;
-let lastDailyHuntTime = 0;
+let lastCycleTime = 0;
+let loggedSleepWindow = false;
+
+function getIstHour() {
+  try {
+    const hourStr = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      hour12: false
+    }).format(new Date());
+    return parseInt(hourStr, 10);
+  } catch (_) {
+    const utcNow = new Date();
+    const istMs = utcNow.getTime() + 330 * 60 * 1000;
+    return new Date(istMs).getUTCHours();
+  }
+}
+
+function isWithinActiveHoursIST() {
+  const h = getIstHour();
+  return h >= ACTIVE_START_HOUR_IST && h < ACTIVE_END_HOUR_IST;
+}
 
 function log(msg) {
   const timestamp = new Date().toISOString();
@@ -63,6 +88,15 @@ function isRunnerLockActive() {
 }
 
 async function performTagCheckCycle(reason = "scheduled") {
+  if (!isWithinActiveHoursIST()) {
+    if (!loggedSleepWindow) {
+      log(`🌙 Outside active duty hours (08:00–22:00 IST, current IST hour=${getIstHour()}). Sleeping until 08:00 AM IST.`);
+      loggedSleepWindow = true;
+    }
+    return;
+  }
+  loggedSleepWindow = false;
+
   if (isProcessing) {
     log("⏳ Previous check cycle still active. Skipping concurrent run.");
     return;
@@ -74,33 +108,17 @@ async function performTagCheckCycle(reason = "scheduled") {
   }
 
   isProcessing = true;
+  lastCycleTime = Date.now();
   try {
-    log(`🔎 Checking for direct tags/mentions to ${OUR_TWITTER_HANDLE} (trigger: ${reason})...`);
-    const result = await runMentionCheckOnce({ maxMentions: 5 });
-    if (result && result.success) {
-      if (result.mentionsContacted > 0) {
-        log(`🎯 Answered ${result.mentionsContacted} tagged lead(s) immediately without delay!`);
-      } else {
-        log(`✅ Mentions stream checked. No unanswered tags found.`);
-      }
+    log(`🔎 Starting X Outreach & Follow-Up Cycle (trigger: ${reason}) — checking replies, mentions, DMs & recent EPFO distress...`);
+    const huntRes = await huntAndResolveEpfoLeads({ maxLeads: 4 });
+    if (huntRes && huntRes.success) {
+      log(`✅ Cycle completed: ${huntRes.leadsContacted || 0} lead(s)/follow-up(s)/DM(s) handled & funneled to WhatsApp AI Bot.`);
     } else {
-      log(`ℹ️ Mentions check outcome: ${result ? result.reason || result.error : "Unknown"}`);
-    }
-
-    // Check if daily lead hunt is due
-    const now = Date.now();
-    if (now - lastDailyHuntTime > DAILY_HUNT_INTERVAL_MS) {
-      log("⏰ Periodic broad EPFO lead hunt routine due. Initiating...");
-      lastDailyHuntTime = now;
-      try {
-        const huntRes = await huntAndResolveEpfoLeads({ maxLeads: 3 });
-        log(`🎯 Broad lead hunt completed: ${huntRes.leadsContacted || 0} leads resolved.`);
-      } catch (huntErr) {
-        log(`⚠️ Broad lead hunt error: ${huntErr.message}`);
-      }
+      log(`ℹ️ Cycle outcome: ${huntRes ? huntRes.reason || huntRes.error : "Unknown"}`);
     }
   } catch (err) {
-    log(`❌ Error during tag check cycle: ${err.message}`);
+    log(`❌ Error during outreach cycle: ${err.message}`);
   } finally {
     isProcessing = false;
   }
@@ -108,16 +126,15 @@ async function performTagCheckCycle(reason = "scheduled") {
 
 async function startDaemon() {
   log("================================================================");
-  log(`🚀 Starting Autonomous X (Twitter) Mention & Tag Responder Daemon`);
+  log(`🚀 Starting Autonomous X (Twitter) Outreach, Follow-Up & DM Daemon`);
   log(`🎯 Monitored Handle: ${OUR_TWITTER_HANDLE}`);
-  log(`⏱️ Check Interval: ${POLL_INTERVAL_MS / 1000}s | Auto-reconnect: ENABLED`);
+  log(`⏰ Daily Duty Window: 08:00 AM – 10:00 PM IST | Interval: ${Math.round(CHECK_INTERVAL_MS / 60000)}m (~6 checks/day)`);
   log("================================================================");
 
-  // Initial check upon startup
+  // Initial check upon startup (if within active window)
   const onlineAtStart = await checkInternetConnectivity();
   if (onlineAtStart) {
     isOffline = false;
-    log("🌐 Internet connection active at startup. Performing initial tag check...");
     await performTagCheckCycle("startup");
   } else {
     isOffline = true;
@@ -126,7 +143,7 @@ async function startDaemon() {
 
   // Main Event Loop
   while (isRunning) {
-    const sleepDuration = isOffline ? OFFLINE_CHECK_MS : POLL_INTERVAL_MS;
+    const sleepDuration = isOffline ? OFFLINE_CHECK_MS : SLEEP_POLL_MS;
     await new Promise((r) => setTimeout(r, sleepDuration));
 
     if (!isRunning) break;
@@ -143,13 +160,13 @@ async function startDaemon() {
 
     // Internet is active
     if (isOffline) {
-      // Transition from offline to online!
       isOffline = false;
-      log("⚡ [ONLINE] Internet connection restored! Resuming immediate tag check without delay...");
-      await performTagCheckCycle("internet_restored");
-    } else {
-      // Normal scheduled periodic poll
-      await performTagCheckCycle("periodic_poll");
+      log("⚡ [ONLINE] Internet connection restored!");
+      if (Date.now() - lastCycleTime >= 30 * 60 * 1000) {
+        await performTagCheckCycle("internet_restored");
+      }
+    } else if (Date.now() - lastCycleTime >= CHECK_INTERVAL_MS) {
+      await performTagCheckCycle("scheduled_daily_check");
     }
   }
 
