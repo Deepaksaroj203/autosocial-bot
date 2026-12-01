@@ -11,6 +11,7 @@ const { runMentionCheckOnce, huntAndResolveEpfoLeads, OUR_TWITTER_HANDLE } = req
 
 const LOG_FILE = path.join(__dirname, "x_mention_daemon.log");
 const LOCK_FILE = path.join(__dirname, "daily_runner.lock");
+const PID_FILE = path.join(__dirname, "x_mention_daemon.pid");
 // Active window: 08:00 AM to 10:00 PM (22:00) IST -> 14 hours/day
 const ACTIVE_START_HOUR_IST = 8;
 const ACTIVE_END_HOUR_IST = 22;
@@ -124,7 +125,40 @@ async function performTagCheckCycle(reason = "scheduled") {
   }
 }
 
+function acquireSingleInstanceLock() {
+  try {
+    if (fs.existsSync(PID_FILE)) {
+      const oldPid = parseInt(fs.readFileSync(PID_FILE, "utf8").trim(), 10);
+      if (oldPid && oldPid !== process.pid) {
+        try {
+          process.kill(oldPid, 0); // Check if process is alive
+          log(`⚠️ Another x_mention_daemon instance (PID ${oldPid}) is already running. Exiting duplicate instance.`);
+          return false;
+        } catch (_) {
+          // Stale PID file, safe to overwrite
+        }
+      }
+    }
+    fs.writeFileSync(PID_FILE, String(process.pid), "utf8");
+    const cleanupPid = () => {
+      try {
+        if (fs.existsSync(PID_FILE) && fs.readFileSync(PID_FILE, "utf8").trim() === String(process.pid)) {
+          fs.unlinkSync(PID_FILE);
+        }
+      } catch (_) {}
+    };
+    process.on("exit", cleanupPid);
+    return true;
+  } catch (err) {
+    log(`⚠️ PID lock warning: ${err.message}`);
+    return true;
+  }
+}
+
 async function startDaemon() {
+  if (!acquireSingleInstanceLock()) {
+    process.exit(0);
+  }
   log("================================================================");
   log(`🚀 Starting Autonomous X (Twitter) Outreach, Follow-Up & DM Daemon`);
   log(`🎯 Monitored Handle: ${OUR_TWITTER_HANDLE}`);
