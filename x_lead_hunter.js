@@ -26,6 +26,10 @@ const WA_PREFILLED_MSG = "Hi, I saw your reply on Twitter regarding my EPFO issu
 const WA_CONVERSION_LINK = `https://wa.me/${WA_PHONE}?text=${encodeURIComponent(WA_PREFILLED_MSG)}`;
 const OUR_TWITTER_HANDLE = "@EPFOCompliance";
 
+const LOCAL_EPFO_API_URL = (process.env.LOCAL_EPFO_API_URL || process.env.LOCAL_API_URL || "http://127.0.0.1:8000").trim();
+const WEB_EPFO_API_URL = (process.env.WEB_EPFO_API_URL || "https://corporatecompliance.in/api/epfo-copilot/ask").trim();
+const EPFO_API_KEY = (process.env.EPFO_API_KEY || "epfo-admin-key-2026").trim();
+
 // Search queries targeting real members facing EPFO portal/claim distress
 const SEARCH_QUERIES = [
   '(epfo OR @socialepfo) (rejection OR rejected OR stuck OR "not working" OR error OR grievance)',
@@ -162,6 +166,34 @@ function downloadImageBuffer(url) {
  * Strips any accidental tagging of official government handles (@socialepfo, etc.)
  * to avoid spamming government departments or violating regulatory/platform guidelines.
  */
+/**
+ * Computes X (Twitter) weighted character length where every URL counts as 23 chars (t.co).
+ */
+function getXWeightedLength(text) {
+  if (!text) return 0;
+  return String(text).replace(/https?:\/\/\S+/gi, "x".repeat(23)).length;
+}
+
+/**
+ * Trims a tweet only if its X-weighted length exceeds maxWeighted (278),
+ * preserving any trailing URL and suffix cleanly without ever chopping a URL in half.
+ */
+function safeTrimTweetForX(text, maxWeighted = 278) {
+  const raw = String(text || "").trim();
+  if (getXWeightedLength(raw) <= maxWeighted) return raw;
+
+  // Preserve trailing URL + suffix if present
+  const urlMatch = raw.match(/(https?:\/\/\S+)([\s\S]*)$/);
+  if (urlMatch) {
+    const tail = urlMatch[0];
+    const head = raw.slice(0, urlMatch.index).trim();
+    const tailWeighted = getXWeightedLength(tail) + 4; // "... "
+    const allowedHead = Math.max(40, maxWeighted - tailWeighted);
+    return `${head.slice(0, allowedHead).trim()}... ${tail}`;
+  }
+  return raw.slice(0, maxWeighted - 3) + "...";
+}
+
 function sanitizeReplyText(text) {
   if (!text || typeof text !== "string") return "";
   return text
@@ -174,31 +206,157 @@ function sanitizeReplyText(text) {
 }
 
 /**
- * Reads the full conversation thread at a tweet URL before replying
+ * Queries the EPFO Intelligence System (/v1/copilot/chat & /v1/portal/troubleshoot)
+ * with live statutory scraping & circular grounding before Gemini formulates the reply.
+ */
+async function fetchEpfoIntelligence(query, errorCode = null) {
+  const apiHeaders = {
+    "Content-Type": "application/json",
+    "X-API-Key": EPFO_API_KEY
+  };
+
+  let troubleshootContext = "";
+  const detectedCode = errorCode || (query.match(/\b(GERR-\d+|RFE-\d+|ERR-\d+|E-\d{3,4})\b/i)?.[1] || null);
+  if (detectedCode) {
+    try {
+      const trRes = await fetch(`${LOCAL_EPFO_API_URL}/v1/portal/troubleshoot`, {
+        method: "POST",
+        headers: apiHeaders,
+        body: JSON.stringify({ error_code: detectedCode.toUpperCase(), portal_side: "MEMBER" }),
+        signal: AbortSignal.timeout(6000)
+      });
+      if (trRes.ok) {
+        const t = await trRes.json();
+        if (t.found && t.solutions?.length) {
+          const s = t.solutions[0];
+          troubleshootContext =
+            `[Portal Troubleshooter for ${s.error_code}]\n` +
+            `Root Cause: ${s.root_cause}\n` +
+            `Steps:\n${(s.workaround_steps || []).map((st, idx) => `${idx + 1}. ${st}`).join("\n")}\n\n`;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Primary: Local EPFO Intelligence System (take time to scrape & synthesize accurately)
+  try {
+    log(`🧠 Querying EPFO Intelligence System (${LOCAL_EPFO_API_URL}) for statutory resolution...`);
+    const res = await fetch(`${LOCAL_EPFO_API_URL}/v1/copilot/chat`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({ query: query.slice(0, 2000) }),
+      signal: AbortSignal.timeout(60000)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.answer_markdown) {
+        const liveSources = (data.live_scraped_sources || [])
+          .slice(0, 3)
+          .map(s => `- ${s.title} (${s.date || ""})`)
+          .join("\n");
+        log(`✅ EPFO Intelligence returned statutory analysis (intent=${data.intent}, live_sources=${data.live_scraped_sources?.length || 0})`);
+        return (
+          troubleshootContext +
+          data.answer_markdown +
+          (liveSources ? `\n\n[Live EPFO Circulars Referenced]\n${liveSources}` : "")
+        );
+      }
+    }
+  } catch (err) {
+    log(`⚠️ Local EPFO Intelligence unavailable (${err.message}); trying web API fallback...`);
+  }
+
+  // Fallback: corporatecompliance.in API
+  try {
+    const webRes = await fetch(WEB_EPFO_API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: query.slice(0, 2000) }),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (webRes.ok) {
+      const data = await webRes.json();
+      const ans = data.answer_markdown || data.answer || data.reply || "";
+      if (ans) {
+        return troubleshootContext + ans;
+      }
+    }
+  } catch (err) {
+    log(`⚠️ Web EPFO API fallback error: ${err.message}`);
+  }
+
+  return troubleshootContext || "";
+}
+
+/**
+ * Reads the FULL conversation thread (parent tweets, target tweet, connected replies,
+ * expanded "Show more" text, and all attached error/passbook screenshots) before replying.
  */
 async function readFullThreadContext(page, tweetUrl) {
   try {
-    log(`📖 Inspecting full conversation thread at: ${tweetUrl}...`);
-    await page.goto(tweetUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
-    await page.waitForTimeout(2500);
+    log(`📖 Inspecting full conversation thread & replies at: ${tweetUrl}...`);
+    await page.goto(tweetUrl, { waitUntil: "domcontentloaded", timeout: 40000 });
+    await page.waitForTimeout(3500);
+
+    // Expand any truncated "Show more" tweets in the thread
+    try {
+      const showMoreLinks = await page.locator('[data-testid="tweet-text-show-more-link"]').all();
+      for (const link of showMoreLinks.slice(0, 5)) {
+        if (await link.isVisible({ timeout: 500 }).catch(() => false)) {
+          await link.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(400);
+        }
+      }
+    } catch (_) {}
+
+    // Scroll down gently to load connected thread replies / EPFO responses
+    await page.mouse.wheel(0, 700);
+    await page.waitForTimeout(2000);
 
     const articles = await page.locator('article[data-testid="tweet"]').all();
-    if (articles.length === 0) return null;
+    if (articles.length === 0) return { threadText: null, imageUrls: [], targetTweetFullText: null };
 
     const threadSnippets = [];
-    for (let i = 0; i < Math.min(articles.length, 5); i++) {
+    const imageUrls = [];
+    let targetTweetFullText = null;
+    const targetIdMatch = tweetUrl.match(/\/status\/(\d+)/);
+    const targetId = targetIdMatch ? targetIdMatch[1] : null;
+
+    for (let i = 0; i < Math.min(articles.length, 12); i++) {
       const art = articles[i];
       const authorText = await art.locator('[data-testid="User-Name"]').first().innerText().catch(() => "");
-      const cleanAuthor = authorText.split("\n")[0] || "User";
+      const handleMatch = authorText.match(/@([a-zA-Z0-9_]+)/);
+      const handle = handleMatch ? `@${handleMatch[1]}` : (authorText.split("\n")[0] || "User");
       const tweetBody = await art.locator('[data-testid="tweetText"]').first().innerText().catch(() => "");
+
+      // Check if this article is the exact target tweet
+      const artLink = await art.locator('a[href*="/status/"]').first().getAttribute("href").catch(() => "");
+      const isTarget = targetId && artLink && artLink.includes(`/status/${targetId}`);
+      if (isTarget && tweetBody) {
+        targetTweetFullText = tweetBody;
+      }
+
+      // Collect any screenshots / photos in this tweet
+      const imgs = await art.locator('[data-testid="tweetPhoto"] img').all();
+      for (const img of imgs) {
+        const src = await img.getAttribute("src").catch(() => null);
+        if (src && !imageUrls.includes(src) && imageUrls.length < 3) {
+          imageUrls.push(src);
+        }
+      }
+
       if (tweetBody) {
-        threadSnippets.push(`${cleanAuthor}: ${tweetBody}`);
+        const prefix = isTarget ? `[TARGET TWEET] ${handle}` : handle;
+        threadSnippets.push(`${prefix}: ${tweetBody}`);
       }
     }
-    return threadSnippets.join("\n---\n");
+
+    const threadText = threadSnippets.join("\n---\n");
+    log(`📚 Read ${threadSnippets.length} tweet(s) & ${imageUrls.length} screenshot(s) from thread.`);
+    return { threadText, imageUrls, targetTweetFullText };
   } catch (err) {
     log(`⚠️ Could not read full thread context: ${err.message}`);
-    return null;
+    return { threadText: null, imageUrls: [], targetTweetFullText: null };
   }
 }
 
@@ -258,59 +416,73 @@ OR
 }
 
 /**
- * Uses Gemini AI + corporatecompliance.in Catalog to formulate an authoritative
- * solution-cum-advertisement 2-part tweet reply with direct WhatsApp link.
- * Strictly enforces legal disclaimers and avoids government impersonation.
+ * Uses EPFO Intelligence System + Gemini AI + corporatecompliance.in Catalog to formulate
+ * an authoritative, accurate solution-cum-advertisement 2-part tweet reply with direct WhatsApp link.
+ * Strictly enforces legal disclaimers, thread-context understanding, and avoids government impersonation.
  */
-async function generateSolutionTweet(tweetLead, imageBuffer = null, fullThreadContext = "") {
+async function generateSolutionTweet(tweetLead, imageInput = null, fullThreadContext = "") {
   const { userHandle, tweetText, tweetUrl } = tweetLead;
-  const combinedContext = `${tweetText} ${fullThreadContext}`;
+  const combinedContext = `${tweetText}\n\n${fullThreadContext || ""}`.trim();
   const matchedResource = matchCorporateResource(combinedContext, null, tweetLead.matchedClues?.join(" ") || "");
-  const resourceUrl = matchedResource?.url || "https://corporatecompliance.in/cases/create?ref=x_lead";
-  const resourceTitle = matchedResource?.title || "EPFO Statutory Compliance & Resolution Guide";
+  const resourceUrl = matchedResource?.url || "https://corporatecompliance.in/epfo-error";
+  const resourceTitle = matchedResource?.title || "EPFO Error & Grievance Resolution Guide";
 
-  const modelsToTry = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+  // Step 1: Query EPFO Intelligence System (live epfo.gov.in circulars + statutory copilot + error troubleshooter)
+  const epfoIntelligenceContext = await fetchEpfoIntelligence(combinedContext);
+
+  // Normalize images (supports single Buffer or array of Buffers from thread)
+  const imageBuffers = Array.isArray(imageInput)
+    ? imageInput.filter(Boolean)
+    : (imageInput ? [imageInput] : []);
+
+  // Use higher-accuracy Gemini model first, then fallback to lite
+  const modelsToTry = ["gemini-flash-latest", "gemini-flash-lite-latest"];
   const isMention = !!tweetLead.isDirectMention;
   const leadContextDesc = isMention
     ? `This user directly TAGGED or MENTIONED @EPFOCompliance requesting urgent personal guidance.`
     : `A distressed PF member posted this query on X/Twitter regarding their stuck claim/account:`;
 
   const prompt = `You are the Senior Statutory EPFO Advisor at CorporateCompliance (@EPFOCompliance).
+Take time to read the ENTIRE thread context, any attached screenshots, and the EPFO Intelligence statutory analysis carefully before drafting the reply.
+
 ${leadContextDesc}
 User: ${userHandle}
-Tweet Content: "${tweetText}"
-${fullThreadContext ? `Full Thread Context:\n"""${fullThreadContext.slice(0, 1000)}"""\n` : ""}
-Our verified resource on this topic:
+Target Tweet: "${tweetText}"
+
+${fullThreadContext ? `FULL THREAD & REPLIES CONTEXT:\n"""\n${fullThreadContext.slice(0, 3500)}\n"""\n` : ""}
+${epfoIntelligenceContext ? `EPFO INTELLIGENCE SYSTEM (STATUTORY & LIVE CIRCULAR ANALYSIS):\n"""\n${epfoIntelligenceContext.slice(0, 4000)}\n"""\n` : ""}
+Candidate corporatecompliance.in Resource:
 Title: "${resourceTitle}"
 URL: ${resourceUrl}
+(IMPORTANT: Only include ${resourceUrl} if its topic genuinely matches the user's exact issue! If it is off-topic, use https://corporatecompliance.in/epfo-error instead.)
+
 Our WhatsApp 1-on-1 Advisory Desk Link:
 ${WA_CONVERSION_LINK}
 
-CRITICAL LEGAL, STATUTORY & REGULATORY SAFETY RULES (STRICT COMPLIANCE):
+CRITICAL LEGAL, STATUTORY & QUALITY RULES (STRICT COMPLIANCE):
 1. ZERO GOVERNMENT IMPERSONATION: We are CorporateCompliance, an independent private consultancy and statutory advisory desk. Never claim to be EPFO officers or government representatives.
-2. NEVER TAG @socialepfo OR ANY GOVERNMENT HANDLES: Use the word "EPFO" only as a plain noun.
-3. NO FALSE GUARANTEES: Never promise guaranteed claim approvals or illegal bypasses. Only provide legitimate statutory advice under the EPF & MP Act, 1952, EPFO SOP 2024–2025, or Joint Declaration rules.
-4. TWEET 1 (Diagnosis & Statutory Step):
+2. NEVER TAG @socialepfo OR ANY GOVERNMENT HANDLES: Use "EPFO" only as a plain noun.
+3. NO FALSE GUARANTEES: Never promise guaranteed claim approvals or illegal bypasses. Only provide accurate statutory advice under the EPF & MP Act, 1952, EPFO SOP 2024–2025, Joint Declaration rules, Form 13 / CPGRAMS / EPFiGMS escalation.
+4. ACCURATE RESOLUTION PROCESS IN TWEET 1:
    - ${isMention ? `Start with "${userHandle} Hello! Thanks for reaching out to CorporateCompliance."` : `Start with "${userHandle} Hello!"`}
-   - Restate the exact root cause of their rejection/error under statutory rules (e.g. portal verification hold, employer joint declaration, KYC mismatch, ECR lag, Para 72).
-   - Give 1 clear actionable step they or their employer must take.
-   - Include the verified guide link: ${resourceUrl}
+   - Give the EXACT root cause AND concrete step-by-step resolution process tailored to their thread (e.g., if GERR-01 manual linking fails + grievances closed: align Name/DOB/Father's name via Joint Declaration with ex-employer, escalate closed EPFiGMS via CPGRAMS/Regional Office with Aadhaar/PAN/UAN proofs, then submit Form 13 transfer).
+   - Include ONLY a verified, topic-matching link (${resourceUrl} or https://corporatecompliance.in/epfo-error).
    - End with "(1/2)"
-   - STRICT LIMIT: Total Tweet 1 length MUST BE UNDER 265 CHARACTERS.
+   - STRICT LIMIT: Total Tweet 1 length MUST BE UNDER 275 CHARACTERS (URL counts as 23 chars on X, so keep text crisp and complete without cutting off mid-sentence!).
 5. TWEET 2 (1-on-1 Consultation Invite & WhatsApp Funnel + Mandatory Legal Disclaimer):
-   - Start with "${userHandle} For 1-on-1 passbook audit & case resolution, connect directly with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]"
+   - Format: "${userHandle} Need 1-on-1 passbook/grievance audit & end-to-end resolution? Connect with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]"
    - STRICT LIMIT: Total Tweet 2 length MUST BE UNDER 275 CHARACTERS.
 6. Output ONLY valid JSON (no markdown formatting, no backticks):
-   {"tweet1": "...", "tweet2": "...", "diagnosisSummary": "..."}`;
+   {"tweet1": "...", "tweet2": "...", "diagnosisSummary": "...", "chosenResourceUrl": "..."}`;
 
   for (const model of modelsToTry) {
     try {
       const parts = [];
-      if (imageBuffer) {
+      for (const buf of imageBuffers.slice(0, 3)) {
         parts.push({
           inlineData: {
             mimeType: "image/jpeg",
-            data: imageBuffer.toString("base64")
+            data: buf.toString("base64")
           }
         });
       }
@@ -318,7 +490,7 @@ CRITICAL LEGAL, STATUTORY & REGULATORY SAFETY RULES (STRICT COMPLIANCE):
 
       const aiModel = genAI.getGenerativeModel({
         model,
-        generationConfig: { temperature: 0.2, maxOutputTokens: 600 }
+        generationConfig: { temperature: 0.15, maxOutputTokens: 800 }
       });
 
       const response = await aiModel.generateContent({ contents: [{ role: "user", parts }] });
@@ -335,14 +507,15 @@ CRITICAL LEGAL, STATUTORY & REGULATORY SAFETY RULES (STRICT COMPLIANCE):
           t2 = t2.replace(/\s*\(2\/2\).*$/, "") + " (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]";
         }
 
-        if (t1.length > 275) t1 = t1.slice(0, 268) + "... (1/2)";
-        if (t2.length > 275) t2 = t2.slice(0, 268) + "... (2/2)";
+        t1 = safeTrimTweetForX(t1, 278);
+        t2 = safeTrimTweetForX(t2, 278);
 
         return {
           tweet1: t1,
           tweet2: t2,
           diagnosisSummary: parsed.diagnosisSummary || resourceTitle,
-          resourceUrl
+          resourceUrl: parsed.chosenResourceUrl || resourceUrl,
+          usedEpfoIntelligence: Boolean(epfoIntelligenceContext)
         };
       }
     } catch (err) {
@@ -351,14 +524,15 @@ CRITICAL LEGAL, STATUTORY & REGULATORY SAFETY RULES (STRICT COMPLIANCE):
   }
 
   // Robust deterministic fallback if Gemini fails
-  const t1 = `${userHandle} Hello! Under statutory EPFO rules, claim/portal rejections typically occur due to employer KYC mismatch or portal declaration holds. Verify your Joint Declaration & passbook audit steps: ${resourceUrl} (1/2)`;
-  const t2 = `${userHandle} For 1-on-1 expert passbook audit & case resolution, connect with our independent specialists on WhatsApp: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+  const t1 = `${userHandle} Hello! Under EPFO rules, align Name/DOB/KYC on old PF ID & UAN via Joint Declaration, then file Form 13 transfer or escalate closed EPFiGMS via CPGRAMS. Guide: https://corporatecompliance.in/epfo-error (1/2)`;
+  const t2 = `${userHandle} For 1-on-1 passbook audit & case resolution, connect with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 
   return {
-    tweet1: sanitizeReplyText(t1).slice(0, 270),
-    tweet2: sanitizeReplyText(t2).slice(0, 275),
+    tweet1: safeTrimTweetForX(sanitizeReplyText(t1), 278),
+    tweet2: safeTrimTweetForX(sanitizeReplyText(t2), 278),
     diagnosisSummary: resourceTitle,
-    resourceUrl
+    resourceUrl: "https://corporatecompliance.in/epfo-error",
+    usedEpfoIntelligence: Boolean(epfoIntelligenceContext)
   };
 }
 
@@ -522,9 +696,12 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
             continue;
           }
 
-          // 2. Read full conversation thread context before answering
-          const fullThreadContext = await readFullThreadContext(page, tweetUrl);
-          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext || tweetText, userHandle);
+          // 2. Read full conversation thread context & all thread screenshots before answering
+          const threadData = await readFullThreadContext(page, tweetUrl);
+          const fullThreadContext = threadData?.threadText || tweetText;
+          const fullTargetText = threadData?.targetTweetFullText || tweetText;
+
+          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext, userHandle);
           if (!verifyRes.isDistressedMember) {
             log(`🚫 [THREAD-VERIFICATION] Tagged user ${userHandle} disqualified (Reason: ${verifyRes.reason}). Skipping reply.`);
             tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
@@ -532,22 +709,24 @@ async function checkAndReplyToMentions(page, tracker, { maxMentions = 5 } = {}) 
             continue;
           }
 
-          let imageBuffer = null;
-          if (photoUrl) {
-            imageBuffer = await downloadImageBuffer(photoUrl);
+          const allPhotoUrls = [...new Set([photoUrl, ...(threadData?.imageUrls || [])].filter(Boolean))].slice(0, 3);
+          const imageBuffers = [];
+          for (const url of allPhotoUrls) {
+            const buf = await downloadImageBuffer(url);
+            if (buf) imageBuffers.push(buf);
           }
 
           const tweetLead = {
             tweetId,
             tweetUrl,
             userHandle,
-            tweetText,
+            tweetText: fullTargetText,
             matchedClues: ["@EPFOCompliance_direct_tag"],
             isDirectMention: true
           };
 
-          log(`🤖 Generating statutory reply for verified distressed subscriber ${userHandle}...`);
-          const solution = await generateSolutionTweet(tweetLead, imageBuffer, fullThreadContext || tweetText);
+          log(`🤖 Generating statutory reply via EPFO Intelligence + Gemini for ${userHandle}...`);
+          const solution = await generateSolutionTweet(tweetLead, imageBuffers, fullThreadContext);
 
           log(`💬 Tweet 1: ${solution.tweet1}`);
           log(`💬 Tweet 2: ${solution.tweet2}`);
@@ -750,9 +929,12 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
           log(`📝 Tweet: "${tweetText.replace(/\n/g, " ").slice(0, 120)}..."`);
           if (photoUrl) log(`📸 Error Screenshot Attached: ${photoUrl}`);
 
-          // Deep Validation: Read the full conversation thread before drafting or replying
-          const fullThreadContext = await readFullThreadContext(page, tweetUrl);
-          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext || tweetText, userHandle);
+          // Deep Validation: Read the full conversation thread & all thread screenshots before drafting or replying
+          const threadData = await readFullThreadContext(page, tweetUrl);
+          const fullThreadContext = threadData?.threadText || tweetText;
+          const fullTargetText = threadData?.targetTweetFullText || tweetText;
+
+          const verifyRes = await verifyDistressedMemberWithGemini(fullThreadContext, userHandle);
           if (!verifyRes.isDistressedMember) {
             log(`🚫 [THREAD-FILTER] ${userHandle} disqualified after full thread inspection (Reason: ${verifyRes.reason}). Skipping.`);
             tracker.repliedUsers[userHandle.toLowerCase().replace("@", "")] = new Date().toISOString();
@@ -762,15 +944,17 @@ async function huntAndResolveEpfoLeads({ maxLeads = 3 } = {}) {
 
           log(`✅ Verified Distressed Subscriber: ${userHandle} (Issue: ${verifyRes.issueSummary || "Personal PF distress"})`);
 
-          // Download image buffer if available
-          let imageBuffer = null;
-          if (photoUrl) {
-            imageBuffer = await downloadImageBuffer(photoUrl);
+          // Download up to 3 image buffers from the thread if available
+          const allPhotoUrls = [...new Set([photoUrl, ...(threadData?.imageUrls || [])].filter(Boolean))].slice(0, 3);
+          const imageBuffers = [];
+          for (const url of allPhotoUrls) {
+            const buf = await downloadImageBuffer(url);
+            if (buf) imageBuffers.push(buf);
           }
 
-          // Formulate AI Solution with strict legal safeguards & statutory references
-          const tweetLead = { tweetId, tweetUrl, userHandle, tweetText, matchedClues };
-          const solution = await generateSolutionTweet(tweetLead, imageBuffer, fullThreadContext || tweetText);
+          // Formulate AI Solution with EPFO Intelligence + Gemini & strict legal safeguards
+          const tweetLead = { tweetId, tweetUrl, userHandle, tweetText: fullTargetText, matchedClues };
+          const solution = await generateSolutionTweet(tweetLead, imageBuffers, fullThreadContext);
           log(`💡 Formulated Solution: "${solution.diagnosisSummary}"`);
           log(`💬 Tweet 1: ${solution.tweet1}`);
           log(`💬 Tweet 2: ${solution.tweet2}`);
@@ -818,6 +1002,8 @@ module.exports = {
   huntAndResolveEpfoLeads,
   checkAndReplyToMentions,
   runMentionCheckOnce,
+  generateSolutionTweet,
+  fetchEpfoIntelligence,
   scoreTweetLead,
   hasBeenProcessed,
   loadTracker,

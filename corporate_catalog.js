@@ -444,6 +444,19 @@ function matchCorporateResource(headline, allResources = null, contextText = "")
     } catch (_) {}
     const itemCombined = itemTitle + " " + itemSlug + " " + (item.solutionFacts || "");
 
+    // 0. Semantic Topic Guards (Prevent catastrophic mismatches like linking "Deceased Member UAN" to a living member's GERR-01 query)
+    const isDeceasedArticle = /\b(deceased|death|demise|nominee|form 20|form 5if)\b/i.test(itemCombined);
+    const queryMentionsDeath = /\b(deceased|death|demise|expired|passed away|late|nominee|form 20|form 5if|widow|legal heir)\b/i.test(fullText);
+    if (isDeceasedArticle && !queryMentionsDeath) {
+      continue;
+    }
+
+    const isEmployerLitigationArticle = /\b(vishwas|14b|7q|cgit|contractor liability|principal employer|startup funding|m&a)\b/i.test(itemCombined);
+    const queryMentionsLitigation = /\b(vishwas|14b|7q|cgit|damages|penalty|contractor|principal employer|employer portal|ecr error|rfe-3|rfe-37)\b/i.test(fullText);
+    if (isEmployerLitigationArticle && !queryMentionsLitigation) {
+      continue;
+    }
+
     // 1. Number / Statutory Section Exact Match (Massive signal: 25000 -> 25000, 14b -> 14b)
     for (const num of normalizedNumbers) {
       if (itemCombined.includes(num)) {
@@ -497,12 +510,18 @@ function matchCorporateResource(headline, allResources = null, contextText = "")
     }
   }
 
-  if (bestMatch && highestScore >= 20) {
+  if (bestMatch && highestScore >= 40) {
     return bestMatch;
   }
 
-  // Fallback to high priority tool or blog
-  return FALLBACK_RESOURCES[0];
+  // Fallback to EPFO Error / Compliance Desk page instead of irrelevant blog
+  return {
+    title: "EPFO Error & Grievance Resolution Guide",
+    cta: "Resolve EPFO portal & claim errors:",
+    url: "https://corporatecompliance.in/epfo-error",
+    solutionFacts: "Statutory EPFO portal error troubleshooting, UAN linking, Joint Declaration, and CPGRAMS/EPFiGMS escalation.",
+    priority: 10
+  };
 }
 
 module.exports = {
