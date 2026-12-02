@@ -81,6 +81,235 @@ async function callGeminiWithFallback(genAI, prompt, options = {}) {
   throw lastErr || new Error("All Gemini model endpoints failed.");
 }
 
+// Preserved uppercase acronyms & domain terms for clean Title Case normalization
+const PRESERVED_HEADLINE_TOKENS = new Set([
+  "EPFO", "EPF", "PF", "EPS", "EPS-95", "EDLI", "UAN", "VPF", "KYC", "PAN",
+  "HR", "CFO", "CEO", "ECR", "TRRN", "DSC", "BGV", "PIB", "ESIC", "IITF",
+  "DLC", "SWP", "UPI", "SOP", "CBT", "RBI", "GST", "TDS", "CTC", "DA",
+  "IT", "AI", "US", "UK", "UT", "PM", "CM", "PSU", "MSME", "NCPA", "PDUNASS",
+  "GOI", "SBI", "ATM", "OTP", "SSA", "COC", "UMANG", "EPFIGMS", "NPS", "VISHWAS", "IPPB"
+]);
+
+const MINOR_TITLE_WORDS = new Set([
+  "a", "an", "the", "and", "but", "or", "for", "nor", "on", "at", "to",
+  "by", "of", "in", "up", "via", "vs", "from", "into", "with", "over", "under"
+]);
+
+const HONORIFIC_MAP = {
+  "DR": "Dr",
+  "DR.": "Dr.",
+  "MR": "Mr",
+  "MR.": "Mr.",
+  "MRS": "Mrs",
+  "MRS.": "Mrs.",
+  "MS": "Ms",
+  "MS.": "Ms.",
+  "SMT": "Smt",
+  "SMT.": "Smt.",
+  "SHRI": "Shri"
+};
+
+/**
+ * Detects Khasi, Devanagari/Indic/non-Latin scripts, diacritics, and Hinglish tokens.
+ */
+function containsNonEnglishLanguage(text) {
+  if (!text || typeof text !== "string") return false;
+  const s = text.trim();
+  if (!s) return false;
+
+  // Reject Indic, Arabic, Cyrillic, CJK, and other non-Latin scripts
+  if (/[\u0900-\u0DFF\u0400-\u06FF\u4E00-\u9FFF]/.test(s)) {
+    return true;
+  }
+
+  // Reject Latin diacritics outside standard typography (e.g. Khasi 'Ï' in KA JINGÏAID / ÏA)
+  if (/[\u00C0-\u024F]/.test(s)) {
+    return true;
+  }
+
+  // Unmistakable Khasi / regional transliterated tokens
+  if (/\bjing[a-z]{3,}\b/i.test(s)) return true;
+  if (/\b(jong|lynti|tylli|snem|pynlong|bynta|nongtrei|subhashitam|spardha|abhivyakti|vichaar)\b/i.test(s)) {
+    return true;
+  }
+
+  // Khasi particle clusters (at least 2 distinct Khasi grammatical particles in one headline/line)
+  const khasiParticles = s.match(/\b(ka|ki|ba|ban|na|ha|bad|ia)\b/gi) || [];
+  const uniqueKhasi = new Set(khasiParticles.map((w) => w.toLowerCase()));
+  if (uniqueKhasi.size >= 2) return true;
+
+  // Unmistakable Romanized Hindi / Hinglish words
+  if (/\b(ruko|hisaab|asli|karein|bhejo|jaante|kya|kaise|kyu|kyon|chahiye|nahi|baat|samjho)\b/i.test(s)) {
+    return true;
+  }
+  const hinglishParticles = s.match(/\b(hai|hoga|hone|karna|karne|apna|mein|baar|kam|yeh|aur)\b/gi) || [];
+  if (new Set(hinglishParticles.map((w) => w.toLowerCase())).size >= 2) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Verifies a headline is non-empty, ASCII-clean English with adequate length.
+ */
+function isCleanEnglishHeadline(title) {
+  if (!title || typeof title !== "string") return false;
+  const trimmed = title.trim();
+  if (trimmed.length < 15) return false;
+  if (containsNonEnglishLanguage(trimmed)) return false;
+
+  const asciiWords = trimmed.match(/[A-Za-z]{2,}/g) || [];
+  return asciiWords.length >= 3;
+}
+
+/**
+ * Ensures fetched news is strictly related to EPFO / PF / Pension / Labour Compliance.
+ */
+function isRelevantEpfoArticle(article) {
+  const title = (article && article.title) ? String(article.title) : "";
+  if (!isCleanEnglishHeadline(title)) return false;
+
+  const offTopicNoise = /\b(iffi|film festival|filmmakers|milk day|urea production|greenfield airport|national highway|biotechnology|homoeopathy|rural women|rural local body|nabard|postal operations)\b/i;
+  if (offTopicNoise.test(title)) return false;
+
+  const relevancePattern = /\b(epfo|epf|pf|eps-?95|edli|uan|vpf|ecr|trrn|provident fund|pension|pensioner|pensioners|retiree|retirees|retirement|life certificate|jeevan pramaan|dlc|gratuity|payroll|wage ceiling|minimum wage|labour|labor|social security|esic|employees|salaried|employer|establishment|annexure-?k|joint declaration|form 31|form 19|form 10d|claim settlement|passbook|nominee|e-?nomination|section 7a|section 14b|section 7q|amnesty scheme|nidhi aapke|shram)\b/i;
+  return relevancePattern.test(title);
+}
+
+/**
+ * Normalizes ALL-CAPS or RSS-truncated headlines into clean grammatical Title Case English.
+ */
+function normalizeHeadlineToEnglishTitleCase(title) {
+  if (!title || typeof title !== "string") return "";
+  let s = title
+    .replace(/\u2019|\u2018/g, "'")
+    .replace(/\u201C|\u201D/g, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const hadEllipsis = /(\.\.\.|…)$/.test(s);
+  s = s.replace(/(\.\.\.|…)+$/g, "").trim();
+
+  if (hadEllipsis) {
+    // Strip dangling incomplete trailing stopword/punctuation from RSS truncation
+    const danglingPattern = /\s+\b(a|an|the|to|for|of|in|on|at|with|by|from|and|or|but|into|via|is|are|was|were|what)$/i;
+    while (danglingPattern.test(s)) {
+      s = s.replace(danglingPattern, "").trim();
+    }
+    s = s.replace(/[:;,\-–—]+$/g, "").trim();
+  }
+
+  const tokens = s.split(" ");
+  const lastIdx = tokens.length - 1;
+
+  return tokens.map((rawToken, idx) => {
+    const match = rawToken.match(/^([^A-Za-z0-9]*)([A-Za-z0-9.\-’']+?)([^A-Za-z0-9]*)$/);
+    if (!match) return rawToken;
+
+    const [, prefix, core, suffix] = match;
+    const upperCore = core.toUpperCase();
+
+    if (HONORIFIC_MAP[upperCore]) {
+      return `${prefix}${HONORIFIC_MAP[upperCore]}${suffix}`;
+    }
+
+    if (PRESERVED_HEADLINE_TOKENS.has(upperCore)) {
+      return `${prefix}${upperCore === "EPFIGMS" ? "EPFiGMS" : upperCore}${suffix}`;
+    }
+
+    // Preserve alphanumeric statute codes like 7A, 14B, 7Q, 10D, 5IF
+    if (/^\d+[A-Za-z]+$/.test(core)) {
+      return `${prefix}${core.toUpperCase()}${suffix}`;
+    }
+
+    const prevToken = idx > 0 ? tokens[idx - 1] : "";
+    const afterBoundary = idx === 0 || idx === lastIdx || /[:\-–—]$/.test(prevToken);
+    const lowerCore = core.toLowerCase();
+
+    if (!afterBoundary && MINOR_TITLE_WORDS.has(lowerCore)) {
+      return `${prefix}${lowerCore}${suffix}`;
+    }
+
+    // Preserve intentional mixed-case tokens (e.g., WhatsApp, e-Nomination) when headline isn't all caps
+    const hasLower = /[a-z]/.test(core);
+    const hasUpper = /[A-Z]/.test(core);
+    if (hasLower && hasUpper && core[0] === core[0].toLowerCase()) {
+      return rawToken;
+    }
+    if (hasLower && hasUpper && core !== upperCore) {
+      return `${prefix}${core[0].toUpperCase()}${core.slice(1)}${suffix}`;
+    }
+
+    // Title-case hyphenated parts individually
+    const titled = core
+      .split("-")
+      .map((part, pIdx) => {
+        const up = part.toUpperCase();
+        if (PRESERVED_HEADLINE_TOKENS.has(up)) return up;
+        const low = part.toLowerCase();
+        if (pIdx > 0 && MINOR_TITLE_WORDS.has(low)) return low;
+        if (low === "e" && part.length === 1) return "e";
+        return low ? low[0].toUpperCase() + low.slice(1) : "";
+      })
+      .join("-");
+
+    return `${prefix}${titled}${suffix}`;
+  }).join(" ");
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Collapses stray horizontal whitespace and fixes punctuation spacing without touching URLs.
+ */
+function tidyGrammarSpacing(text) {
+  if (!text || typeof text !== "string") return "";
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").replace(/\s+([.,;!?])/g, "$1").trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Strips/replaces raw non-English source headlines, Khasi/Hinglish lines, and ALL-CAPS headers.
+ */
+function sanitizeCopyText(rawText, cleanHeadline, leakedRawTitle = "", replacementLine = "") {
+  if (!rawText || typeof rawText !== "string") return rawText;
+  let text = rawText;
+
+  if (leakedRawTitle && leakedRawTitle.length >= 12 && containsNonEnglishLanguage(leakedRawTitle)) {
+    text = text.replace(new RegExp(escapeRegExp(leakedRawTitle), "gi"), cleanHeadline);
+  }
+
+  const lines = text.split(/\r?\n/).map((line) => {
+    const advisoryMatch = line.match(
+      /^(\s*(?:🏛️|🔔|📢|🚨|\d+\/\d+)?\s*(?:\[[^\]]+\]|\S+\s*\|\s*[^:]+:)\s*)(.+)$/
+    );
+    if (
+      advisoryMatch &&
+      (containsNonEnglishLanguage(advisoryMatch[2]) || /^[A-Z0-9\s:.,'"\-–—!?]{20,}$/.test(advisoryMatch[2].trim()))
+    ) {
+      const prefix = advisoryMatch[1]
+        .replace(/\[DAY (\d+)[^\]]*\]/i, `[Day $1 • Statutory Compliance Advisory]`)
+        .replace(/\[Day (\d+) Regulatory Advisory\]/i, `[Day $1 Regulatory Advisory]`);
+      return `${prefix}${cleanHeadline}`;
+    }
+
+    if (containsNonEnglishLanguage(line)) {
+      return replacementLine;
+    }
+
+    return line;
+  });
+
+  return tidyGrammarSpacing(lines.join("\n"));
+}
+
 // Source Classification: Tier 0 (Official) > Tier 1 (Mainstream Media) > Tier 2 (Online Blogs)
 function getSourceTier(article) {
   const src = (article.source || "").toLowerCase();
@@ -176,14 +405,17 @@ async function fetchTopImpressionEpfoNews() {
         const ageMs = Date.now() - pubDate.getTime();
         const daysAgo = Math.max(0, ageMs / (1000 * 60 * 60 * 24));
 
-        if (daysAgo <= 30 && !allArticles.has(cleanTitle)) {
-          allArticles.set(cleanTitle, {
-            title: cleanTitle,
-            rawTitle,
-            source,
-            pubDate: pubDate.toISOString(),
-            daysAgo: Math.round(daysAgo * 10) / 10
-          });
+        if (daysAgo <= 30 && isRelevantEpfoArticle({ title: cleanTitle, source })) {
+          const normalizedTitle = normalizeHeadlineToEnglishTitleCase(cleanTitle);
+          if (!allArticles.has(normalizedTitle)) {
+            allArticles.set(normalizedTitle, {
+              title: normalizedTitle,
+              rawTitle,
+              source,
+              pubDate: pubDate.toISOString(),
+              daysAgo: Math.round(daysAgo * 10) / 10
+            });
+          }
         }
       }
     } catch (err) {
@@ -238,11 +470,13 @@ function isDuplicateHeadline(candidateTitle, history, daysThreshold = 14, simila
   const now = Date.now();
 
   for (const entry of history) {
-    const prevHeadline = (entry.headline || "").toLowerCase().trim();
-    if (!prevHeadline) continue;
+    const candidates = [entry.headline, entry.sourceTitle]
+      .map((t) => (t || "").toLowerCase().trim())
+      .filter(Boolean);
+    if (candidates.length === 0) continue;
 
     // 1. Exact or near-exact string match
-    if (cTitle === prevHeadline) return true;
+    if (candidates.some((prevHeadline) => cTitle === prevHeadline)) return true;
 
     // Check age of post if postedAt is present
     if (entry.postedAt) {
@@ -250,17 +484,19 @@ function isDuplicateHeadline(candidateTitle, history, daysThreshold = 14, simila
       if (ageDays > daysThreshold) continue; // Allow revisiting evergreen themes after 14 days
     }
 
-    // 2. High Jaccard keyword overlap
-    const similarity = calculateSemanticSimilarity(cTitle, prevHeadline);
-    if (similarity >= similarityThreshold) {
-      return true;
-    }
+    for (const prevHeadline of candidates) {
+      // 2. High Jaccard keyword overlap
+      const similarity = calculateSemanticSimilarity(cTitle, prevHeadline);
+      if (similarity >= similarityThreshold) {
+        return true;
+      }
 
-    // 3. Check if 3 or more distinctive keywords overlap
-    const prevWords = new Set(getCleanKeywords(prevHeadline));
-    const commonSignificant = cWords.filter((w) => prevWords.has(w));
-    if (commonSignificant.length >= 3 && (commonSignificant.length / Math.min(cWords.length, prevWords.size)) >= 0.5) {
-      return true;
+      // 3. Check if 3 or more distinctive keywords overlap
+      const prevWords = new Set(getCleanKeywords(prevHeadline));
+      const commonSignificant = cWords.filter((w) => prevWords.has(w));
+      if (commonSignificant.length >= 3 && (commonSignificant.length / Math.min(cWords.length, prevWords.size)) >= 0.5) {
+        return true;
+      }
     }
   }
 
@@ -384,10 +620,14 @@ function getNextUnpostedEvergreenTopic(history) {
   return EVERGREEN_EPFO_CURRICULUM[0];
 }
 
-function savePostedHeadline(headline, source = "", pubDate = "") {
+function savePostedHeadline(headline, source = "", pubDate = "", sourceTitle = "") {
   try {
     const history = getPostedHistory();
-    history.push({ headline, source, pubDate, postedAt: new Date().toISOString() });
+    const entry = { headline, source, pubDate, postedAt: new Date().toISOString() };
+    if (sourceTitle && sourceTitle !== headline) {
+      entry.sourceTitle = sourceTitle;
+    }
+    history.push(entry);
     const trimmed = history.slice(-100);
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(trimmed, null, 2));
   } catch (err) {
@@ -424,24 +664,33 @@ async function fetchEpfoIntelligenceBriefing() {
 async function generateEpfoTweet(genAI) {
   // PRIORITY 0: Check EPFO Intelligence Gateway for verified statutory briefings
   const gatewayBriefing = await fetchEpfoIntelligenceBriefing();
-  if (gatewayBriefing && gatewayBriefing.twitter_thread && gatewayBriefing.twitter_thread.length > 0) {
-    const threadHeadline = `${gatewayBriefing.topic} [Statutory Authority: ${gatewayBriefing.statutory_reference}]`;
+  if (
+    gatewayBriefing &&
+    gatewayBriefing.twitter_thread &&
+    gatewayBriefing.twitter_thread.length > 0 &&
+    !containsNonEnglishLanguage(gatewayBriefing.topic || "")
+  ) {
+    const cleanGatewayTopic = normalizeHeadlineToEnglishTitleCase(gatewayBriefing.topic);
+    const threadHeadline = `${cleanGatewayTopic} [Statutory Authority: ${gatewayBriefing.statutory_reference}]`;
     const history = getPostedHistory();
     if (!isDuplicateHeadline(threadHeadline, history)) {
       console.log(`\n⚖️ PRIORITY 0 ACTIVE: Using 100% verified statutory briefing from EPFO Intelligence System!`);
-      const thread = gatewayBriefing.twitter_thread;
-      savePostedHeadline(threadHeadline, "EPFO Intelligence Gateway", new Date().toISOString());
+      const thread = gatewayBriefing.twitter_thread.map((tw) => {
+        const cleaned = sanitizeCopyText(String(tw || ""), cleanGatewayTopic, gatewayBriefing.topic, cleanGatewayTopic);
+        return cleaned.length > 270 ? cleaned.slice(0, 265) + "..." : cleaned;
+      });
+      savePostedHeadline(threadHeadline, "EPFO Intelligence Gateway", new Date().toISOString(), gatewayBriefing.topic);
       return {
         thread,
         tweetText: thread[0],
-        insight: gatewayBriefing.topic,
+        insight: tidyGrammarSpacing(cleanGatewayTopic),
         headline: threadHeadline,
         source: "EPFO Statutory Intelligence System",
         pubDate: new Date().toISOString(),
         resourceUrl: "https://corporatecompliance.in/epfo",
         resourceTitle: "EPFO Statutory Compliance Master Guide",
-        instagramCaption: gatewayBriefing.instagram_caption,
-        linkedinPost: gatewayBriefing.linkedin_post,
+        instagramCaption: sanitizeCopyText(gatewayBriefing.instagram_caption, cleanGatewayTopic, gatewayBriefing.topic),
+        linkedinPost: sanitizeCopyText(gatewayBriefing.linkedin_post, cleanGatewayTopic, gatewayBriefing.topic),
       };
     } else {
       console.log(`ℹ️ [EPFO Intelligence Gateway] Today's statutory briefing already posted. Checking RSS news candidates...`);
@@ -452,6 +701,7 @@ async function generateEpfoTweet(genAI) {
   const history = getPostedHistory();
 
   const scoredArticles = articles
+    .filter(isRelevantEpfoArticle)
     .map(scoreArticle)
     .filter((a) => !isDuplicateHeadline(a.title, history))
     .sort((a, b) => b.score - a.score);
@@ -532,6 +782,8 @@ Return JSON: { "selectedIndex": <number>, "selectedHeadline": "<title>" }`;
     }
   }
 
+  selectedHeadline = normalizeHeadlineToEnglishTitleCase(selectedHeadline);
+
   // Fallback to fresh unposted topic from Evergreen Master Curriculum if no news available
   if (!selectedHeadline) {
     const evergreen = getNextUnpostedEvergreenTopic(history);
@@ -560,8 +812,8 @@ Topic Facts & Actionable Solution: "${resource.solutionFacts}"
 Target Blog/Tool Guide URL: "${resource.url}"
 
 CRITICAL MANDATE FOR THIS THREAD:
-Every single tweet in this 5-tweet thread MUST BE 100% EXCLUSIVELY about the exact headline topic: "${selectedHeadline}".
-NEVER drift into generic boilerplate (NEVER mention unrelated Section 7A summons, 7Q/14B penal damages, contractor ledgers, or Joint Declarations unless the headline is specifically about them).
+Every single tweet in this 5-tweet thread MUST be written in clear, grammatically accurate Standard Business English and remain 100% exclusively about the exact headline topic: "${selectedHeadline}".
+NEVER include non-English words/sentences (no Khasi, Hindi, Hinglish, or regional text) and NEVER drift into unrelated statutory topics unless directly relevant to the headline.
 
 Follow this STRICT 5-TWEET PROGRESSION:
 
@@ -638,7 +890,14 @@ Return JSON in this exact schema:
     cardInsight = selectedHeadline.slice(0, 110);
   }
 
-  const thread = [tweet1, tweet2, tweet3, tweet4, tweet5].filter(Boolean);
+  const fallbackSummaryLine = `Verified EPFO compliance update: ${selectedHeadline}.`;
+  const thread = [tweet1, tweet2, tweet3, tweet4, tweet5]
+    .filter(Boolean)
+    .map((tw) => {
+      const cleaned = sanitizeCopyText(String(tw), selectedHeadline, "", fallbackSummaryLine);
+      return cleaned.length > 270 ? cleaned.slice(0, 265) + "..." : cleaned;
+    });
+  cardInsight = sanitizeCopyText(cardInsight || selectedHeadline.slice(0, 110), selectedHeadline, "", selectedHeadline.slice(0, 110));
 
   console.log("\n==================== 5-PART THREAD TO POST ====================");
   thread.forEach((tw, idx) => {
@@ -648,7 +907,7 @@ Return JSON in this exact schema:
 
   return {
     thread,
-    tweetText: tweet1, // Primary tweet for card/legacy callers
+    tweetText: thread[0], // Primary tweet for card/legacy callers
     insight: cardInsight,
     headline: selectedHeadline,
     source: selectedSource,
@@ -666,6 +925,12 @@ module.exports = {
   matchCorporateResource,
   getSourceTier,
   scoreArticle,
+  containsNonEnglishLanguage,
+  isCleanEnglishHeadline,
+  isRelevantEpfoArticle,
+  normalizeHeadlineToEnglishTitleCase,
+  tidyGrammarSpacing,
+  sanitizeCopyText,
   fetchTopImpressionEpfoNews,
   getEpfoNewsPool: fetchTopImpressionEpfoNews,
   getPostedHistory,

@@ -16,6 +16,8 @@ from scripts.runner import run_scenario
 from scripts.scenario_generator import generate_scenarios
 from scripts.spec_generator import generate_spec
 
+import utils.transport
+import utils.session
 logger = logging.getLogger(__name__)
 
 

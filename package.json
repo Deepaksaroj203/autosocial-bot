@@ -1,13 +1,24 @@
 {
   "name": "automate-twitter-posts-with-ai",
-  "version": "1.0.0",
-  "description": "",
+  "version": "2.0.0",
+  "description": "AI-powered multi-platform social media automation with video generation",
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node init && node index.js",
     "daily": "node daily_runner.js",
-    "post:browser": "node browser_poster.js"
+    "post:browser": "node browser_poster.js",
+    "video:generate": "node ai_video_generator.js",
+    "video:upload": "node multi_platform_uploader.js",
+    "video:auto": "node video_automation_orchestrator.js",
+    "video:schedule": "node video_automation_orchestrator.js --schedule",
+    "video:status": "node video_automation_orchestrator.js --status",
+    "connect:youtube": "node youtube_poster.js --connect",
+    "connect:tiktok": "start connect_tiktok.bat",
+    "connect:instagram": "start connect_instagram.bat",
+    "connect:linkedin": "start connect_linkedin.bat",
+    "connect:twitter": "start connect_twitter.bat",
+    "setup:video-tasks": "start setup_video_tasks.bat"
   },
   "author": "",
   "license": "ISC",
@@ -17,6 +28,7 @@
     "dotenv": "^16.4.5",
     "playwright": "^1.65.1",
     "rss-parser": "^3.13.0",
-    "twitter-api-v2": "^1.16.1"
+    "twitter-api-v2": "^1.16.1",
+    "undici": "^6.29.1"
   }
 }

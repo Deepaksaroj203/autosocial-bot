@@ -10,7 +10,13 @@ const {
   getPostedHistory,
   savePostedHeadline,
   isDuplicateHeadline,
-  getNextUnpostedEvergreenTopic
+  getNextUnpostedEvergreenTopic,
+  containsNonEnglishLanguage,
+  isCleanEnglishHeadline,
+  isRelevantEpfoArticle,
+  normalizeHeadlineToEnglishTitleCase,
+  tidyGrammarSpacing,
+  sanitizeCopyText
 } = require("./epfo_content");
 const {
   syncCorporateResources,
@@ -181,21 +187,74 @@ function advanceSeriesDay() {
 function generateMythHook(title, category) {
   const t = (title || "").toLowerCase();
   if (t.includes("wage") || t.includes("25,000") || t.includes("ceiling")) {
-    return "PF salary limit ₹25,000 hone se in-hand kam hoga?! 🛑 Ruko... asli hisaab alag hai! 👀";
+    return "Will raising the EPF wage ceiling to ₹25,000 cut your take-home pay? Check the actual statutory math first.";
   }
   if (t.includes("interest") || t.includes("8.25")) {
-    return "PF pe 8.25% interest sabko tax-free milega?! 🛑 Ruko... asli hisaab alag hai! 👀";
+    return "Is EPF's 8.25% interest tax-free for every employee? Here is what the ₹2.5 Lakh rule actually says.";
   }
   if (t.includes("pension") || t.includes("eps") || t.includes("higher")) {
-    return "Higher Pension par Supreme Court aur EPFO ka naya hisaab! 🛑 90% employees miss this! 👀";
+    return "EPS-95 Higher Pension rules explained: Key calculations most salaried employees overlook.";
   }
   if (t.includes("claim") || t.includes("reject") || t.includes("withdrawal")) {
-    return "PF claim baar-baar reject ho raha hai?! 🚫 Ye 3 reasons 95% log nahi jaante! 👀";
+    return "Repeated PF claim rejections? Three preventable KYC mistakes trigger most delays.";
   }
   if (t.includes("vishwas") || t.includes("14b") || t.includes("damage")) {
-    return "EPFO 100% penal damages waive kar raha hai?! ⚠️ Sirf limited time window ke liye! 👀";
+    return "Can employers secure up to a 100% waiver on EPFO Section 14B penal damages? Check eligibility before the window closes.";
   }
-  return `EPFO ka naya rule: Kya aapka PF safe hai?! 🛑 Ruko... asli hisaab alag hai! 👀`;
+  return "New EPFO compliance guidelines are in effect. Verify these essential UAN and KYC checks today.";
+}
+
+/**
+ * Cleans non-English leaks (e.g. Khasi/Hinglish), ALL-CAPS headlines, and punctuation spacing.
+ */
+function sanitizeOmnichannelOutput(output, context = {}) {
+  if (!output || typeof output !== "object") return output;
+
+  const rawArticleTitle = (output.article && output.article.title) ? String(output.article.title).trim() : "";
+  const candidateHeadline = (output.headline || context.fallbackHeadline || "").trim();
+
+  let cleanHeadline = "";
+  if (candidateHeadline && !containsNonEnglishLanguage(candidateHeadline)) {
+    cleanHeadline = normalizeHeadlineToEnglishTitleCase(candidateHeadline);
+  } else if (rawArticleTitle && !containsNonEnglishLanguage(rawArticleTitle)) {
+    cleanHeadline = normalizeHeadlineToEnglishTitleCase(rawArticleTitle);
+  } else if (context.fallbackHeadline && !containsNonEnglishLanguage(context.fallbackHeadline)) {
+    cleanHeadline = normalizeHeadlineToEnglishTitleCase(context.fallbackHeadline);
+  } else {
+    cleanHeadline = "EPFO Statutory Compliance & Member Empowerment Update";
+  }
+
+  const replacementHook =
+    context.mythHook && !containsNonEnglishLanguage(context.mythHook)
+      ? context.mythHook
+      : generateMythHook(cleanHeadline, output.category);
+
+  const cleanBlock = (txt) => sanitizeCopyText(txt, cleanHeadline, rawArticleTitle, replacementHook);
+
+  const sanitizedKeyPoints = Array.isArray(output.keyPoints)
+    ? output.keyPoints.map((kp) => ({
+        badge: tidyGrammarSpacing(kp.badge || "COMPLIANCE ACTION"),
+        text: cleanBlock(kp.text || "")
+      }))
+    : output.keyPoints;
+
+  const sanitizedTwitter = Array.isArray(output.twitter)
+    ? output.twitter.map((tweet) => {
+        const cleaned = cleanBlock(String(tweet || ""));
+        return cleaned.length > 270 ? cleaned.slice(0, 265) + "..." : cleaned;
+      })
+    : output.twitter;
+
+  return {
+    ...output,
+    headline: cleanHeadline,
+    insight: cleanBlock(output.insight || "Verify active establishment filings and compliance records."),
+    keyPoints: sanitizedKeyPoints,
+    linkedin: cleanBlock(output.linkedin),
+    instagram: cleanBlock(output.instagram),
+    facebook: cleanBlock(output.facebook),
+    twitter: sanitizedTwitter
+  };
 }
 
 /**
@@ -284,6 +343,7 @@ async function generateOmnichannelPost(genAI, targetPlatform = "all") {
       const history = getPostedHistory();
 
       const scored = pool
+        .filter(isRelevantEpfoArticle)
         .map(scoreArticle)
         .filter((a) => !isDuplicateHeadline(a.title, history))
         .sort((a, b) => b.score - a.score);
@@ -348,86 +408,93 @@ async function generateOmnichannelPost(genAI, targetPlatform = "all") {
   const dmKwInsta = (series.commentKeywords && series.commentKeywords.instagram) || "PF";
   const dmKwLinkedin = (series.commentKeywords && series.commentKeywords.linkedin) || "COMPLIANCE";
   const dmKwFb = (series.commentKeywords && series.commentKeywords.facebook) || "GUIDE";
-  const mythHook = generateMythHook(article.title, meta.category);
+  const cleanSourceHeadline = isCleanEnglishHeadline(article.title)
+    ? normalizeHeadlineToEnglishTitleCase(article.title)
+    : "EPFO Regulatory Update & Statutory Compliance Advisory";
+  const mythHook = generateMythHook(cleanSourceHeadline, meta.category);
 
   const prompt = `You are the Lead Social Media Growth Director and Senior Corporate Compliance Strategist for "${profile.name}" (${profile.websiteUrl}).
 Analyze this official regulatory news story:
-- Headline: "${article.title}"
-- Description/Context: "${article.description || article.title}"
+- Clean English Headline: "${cleanSourceHeadline}"
+- Description/Context: "${article.description || cleanSourceHeadline}"
 - Source: "${article.source || 'Official Notification'}"
 - Matched Corporate Compliance Guide: "${resource.title}" (${resource.url})
 - Core Solution Facts: "${resource.solutionFacts || ''}"
 - Series Context: "Day ${dayNum} of ${series.seriesTitle}"
-- Viral Myth Hook Reference: "${mythHook}"
+- English Hook Reference: "${mythHook}"
 
-STRICT HIGH-ENGAGEMENT VIRAL RULES ACROSS ALL PLATFORMS:
+MANDATORY LANGUAGE, HEADLINE & GRAMMAR RULES:
+- Use 100% Standard Business English across every single platform and JSON field.
+- STRICTLY ZERO non-English words, phrases, or sentences (never use Khasi, Hindi, Hinglish, Sanskrit, or regional words; translate everything into natural English).
+- NEVER copy ALL-CAPS strings or truncated ("...") snippets. Write your JSON "headline" in clean, complete Title Case (6–12 words), and reuse THAT clean English headline in every post header—never raw shouting text.
+- Proofread every sentence for impeccable English grammar, proper articles (a/an/the), subject-verb agreement, punctuation, and crisp executive readability.
+
+STRICT HIGH-ENGAGEMENT RULES BY PLATFORM:
 
 1. LINKEDIN (C-SUITE & HR THOUGHT LEADERSHIP MASTERCLASS — 350-500 WORDS OF HIGH DOMAIN INTELLIGENCE):
-   - Hook: High-impact opening line exposing an expensive regulatory exposure, costly compliance mistake, or strategic workforce impact for Indian businesses specifically regarding "${article.title}".
-   - Executive Advisory Badge: '🏛️ [DAY ${dayNum} • STATUTORY COMPLIANCE ADVISORY] ${article.title}'
-   - Regulatory Framework: Cite the governing Act and specific provisions strictly applicable to this headline (e.g. relevant scheme sections, Paragraphs of EPF/EPS/EDLI schemes).
-   - Operational Reality: Why portal errors happen, reconciliation issues, or member claim rejections on this specific topic.
-   - 4-Step Strategic Actionable Playbook for Leadership & HR Teams (100% SPECIFIC TO "${article.title}"):
-     Craft 4 concrete, actionable, deeply practical steps strictly for this exact topic (e.g. member portal audits, documentation checklists, payroll updates, or employee advisory). ZERO generic copy-paste boilerplate!
-   - Salaried Member Advisory: What employees must check in their Member Passbook / UAN profile regarding this update.
-   - Lead Magnet / Comment-to-DM Trigger: 'Want our comprehensive EPFO Audit Checklist & Compliance Toolkit? Comment "${dmKwLinkedin}" below and our team will send the full resource directly to your message box.'
+   - Opening Executive Header (Line 1): '🏛️ [Day ${dayNum} • Statutory Compliance Advisory] <Your clean Title-Case English headline>'
+   - Executive Hook: Sharp, grammatically polished 1-2 sentence opening exposing an important regulatory obligation, compliance risk, or workforce impact for Indian businesses regarding this update.
+   - Regulatory Framework: Cite the governing Act and specific provisions applicable to this update (e.g., relevant sections or paragraphs of the EPF, EPS, or EDLI schemes).
+   - Operational Reality: Explain clearly why portal errors, reconciliation gaps, or claim rejections happen in practice.
+   - 4-Step Strategic Action Playbook for Leadership & HR Teams (100% SPECIFIC TO THIS TOPIC):
+     Provide 4 concrete, parallel-structured action steps tailored specifically to this update. Zero generic boilerplate.
+   - Salaried Member Advisory: What employees must verify in their Member Passbook or UAN profile.
+   - Comment-to-DM Lead Magnet: 'Want our comprehensive EPFO Audit Checklist & Compliance Toolkit? Comment "${dmKwLinkedin}" below and our team will share the full resource.'
    - Live Verification Guide Link: '📌 Read the complete step-by-step statutory breakdown and access free calculators: ${resource.url}'
    - Strategic Hashtags: 5-6 professional B2B tags (#EPFO #LabourLaw #Compliance #HRLeadership #PayrollManagement #CorporateGovernance).
 
 2. TWITTER 5-PART THREAD (STRICT 100% HEADLINE-FOCUSED THREAD — ZERO OFF-TOPIC DRIFT):
-   CRITICAL MANDATE: Every single tweet in this 5-tweet thread MUST BE 100% EXCLUSIVELY about the exact headline topic: "${article.title}".
-   NEVER drift into generic boilerplate (NEVER mention unrelated Section 7A summons, 7Q/14B penal damages, contractor ledgers, or Joint Declarations unless the headline is specifically about them).
+   CRITICAL MANDATE: Every tweet in this 5-tweet thread MUST focus exclusively on this topic ("${cleanSourceHeadline}") and use clean, grammatical English.
 
    Follow this STRICT 5-TWEET PROGRESSION:
    - Tweet 1 (Headline Hook & News Introduction — ZERO EXTERNAL LINKS):
-     Start with a compelling hook specifically introducing the headline topic. Explain what this update/news is.
+     Introduce the clean English update clearly with a compelling hook.
      End with: #EPFO #PFCompliance Thread 👇 (1/5)
-     STRICT LIMIT: <= 270 chars. STRICTLY NO URLS in Tweet 1 to protect algorithmic reach.
+     STRICT LIMIT: <= 270 chars. STRICTLY NO URLS in Tweet 1.
 
-   - Tweet 2 (Core Topic Explanation & All About The News):
-     Deep-dive strictly into this specific headline. Explain the background, what the new circular/announcement actually states, who is affected (salaried employees, retirees, or employers), and why this matters right now.
+   - Tweet 2 (Core Topic Explanation):
+     Explain what the update/circular states, who is affected (salaried employees, retirees, or employers), and why it matters now.
      End with: (2/5)
      STRICT LIMIT: <= 270 chars. No links.
 
-   - Tweet 3 (How-To / Step-by-Step Practical Implementation):
-     Provide actionable step-by-step guidance on how to implement or benefit from this exact topic. What exact forms, portal tabs, verification checks, or procedures must the member or HR follow?
+   - Tweet 3 (Step-by-Step Practical Implementation):
+     Provide exact, concise portal actions, forms, or verification checks members or HR teams must follow.
      End with: (3/5)
      STRICT LIMIT: <= 270 chars. No links.
 
    - Tweet 4 (Pros, Cons & Critical Caveats):
-     A realistic, objective breakdown of the Pros (key benefits/advantages) vs Cons (limitations, eligibility criteria, tax impact, or delay risks) strictly regarding this topic.
+     Objective breakdown of key benefits vs. practical limitations or delay risks.
      End with: (4/5)
      STRICT LIMIT: <= 270 chars. No links.
 
-   - Tweet 5 (Conclusion, Website Attraction & Resource Link + Hashtags):
-     A punchy concluding takeaway on this topic + high-converting invitation to access free calculators & step-by-step guides on our website + exact link: "${resource.cta} ${resource.url}".
-     End with: targeted hashtags strictly related to this topic (5/5).
+   - Tweet 5 (Conclusion & Resource Link + Hashtags):
+     Concise closing takeaway + invitation to use free calculators & guides + exact link: "${resource.cta} ${resource.url}".
+     End with relevant hashtags (5/5).
      STRICT LIMIT: <= 270 chars.
 
 3. FACEBOOK (IN-DEPTH COMMUNITY & PAYROLL RESOURCE):
-   - Line 1: '📢 Comment "${dmKwFb}" below to receive our full step-by-step resolution checklist directly in your inbox!'
-   - Executive Title: '🔔 [Day ${dayNum} Regulatory Advisory] ${article.title}'
-   - Clear Plain-Language Breakdown: Explain the issue clearly so that everyday employees and small business owners understand the real impact on their PF and pension.
-   - 4 Key Takeaways strictly tailored to this headline:
+   - Line 1: '📢 Comment "${dmKwFb}" below to receive our complete step-by-step resolution checklist.'
+   - Executive Title: '🔔 [Day ${dayNum} Regulatory Advisory] <Your clean Title-Case English headline>'
+   - Clear Plain-Language Breakdown: Explain the update clearly in grammatical English so employees and business owners understand the real impact on PF and pension savings.
+   - 4 Key Takeaways tailored strictly to this topic:
      📌 What Changed: ...
      ⚖️ Governing Rule / Legal Mandate: ...
      💡 What Salaried Employees Must Do: ...
      🛡️ What Employers & HR Must Do: ...
-   - Step-by-step practical implementation guide (3 clear bullet points).
-   - Full Link: '👉 Read the complete guide & calculate your eligibility at: ${resource.url}'
-   - Closing engagement question to spark shares and comments.
-   - Hashtags: 4-5 relevant community tags.
+   - Practical Action Steps (3 clear numbered bullets).
+   - Full Link: '👉 Read the complete guide and check eligibility at: ${resource.url}'
+   - Closing engagement question + 4-5 relevant hashtags.
 
-4. INSTAGRAM (VIRAL REEL/CAROUSEL FORMULA — HIGH SAVES & COMMENTS):
-   - LINE 1 MUST BE COMMENT-TO-DM TRIGGER: 'Comment "${dmKwInsta}" and I\'ll DM you the official circular PDF & checklist 👇'
+4. INSTAGRAM (ENGLISH-ONLY HIGH-SAVE EDUCATIONAL CAPTION):
+   - LINE 1: 'Comment "${dmKwInsta}" and I\'ll DM you the official checklist and summary 👇'
    - LINE 2: Empty line.
-   - LINE 3: Scroll-stopping pattern interrupt hook: Craft a dynamic, high-curiosity hook specifically about "${article.title}". Do NOT use generic or mismatched hooks. Expose the surprising rule, hidden catch, or big question people are asking.
-   - LINES 4-7: 3 numbered points using clean emojis (1️⃣, 2️⃣, 3️⃣) explaining the real statutory rule, what changed, and the exact action to take.
-   - LINE 8: Series Anchor: 'This is Day ${dayNum} of ${series.seriesTitle}.'
-   - LINE 9: Discussion question tailored to this topic.
+   - LINE 3: Clean English pattern-interrupt hook about this topic (zero Hinglish).
+   - LINES 4-7: 3 numbered points (1️⃣, 2️⃣, 3️⃣) clearly explaining the statutory rule, what changed, and the exact action to take.
+   - LINE 8: 'This is Day ${dayNum} of ${series.seriesTitle}.'
+   - LINE 9: Short English discussion question.
    - LINE 10: '📌 Save this post for your compliance records!'
    - LINE 11: '🔗 Complete guide: ${resource.url} (link in bio: ${profile.websiteUrl})'
-   - LINE 12: 5-8 targeted hashtags strictly matching this topic.
+   - LINE 12: 5-8 relevant hashtags.
 
 Return ONLY a valid JSON object matching this schema:
 {
@@ -467,12 +534,20 @@ Return ONLY a valid JSON object matching this schema:
   }
 }`;
 
+  const sanitizeCtx = {
+    dayNum,
+    seriesTitle: series.seriesTitle,
+    resourceUrl: resource.url,
+    mythHook,
+    fallbackHeadline: cleanSourceHeadline
+  };
+
   try {
     const data = await callGeminiWithFallback(genAI, prompt);
     if (data && data.headline) {
-      return {
+      return sanitizeOmnichannelOutput({
         article,
-        headline: data.headline || article.title,
+        headline: data.headline || cleanSourceHeadline,
         category: data.category || meta.category,
         categoryBadge: data.categoryBadge || meta.categoryBadge,
         governanceTag: data.governanceTag || meta.governanceTag,
@@ -489,17 +564,19 @@ Return ONLY a valid JSON object matching this schema:
         linkedin: data.linkedin?.post,
         instagram: data.instagram?.caption,
         facebook: data.facebook?.post,
-        twitter: buildTwitterThread(data.twitter, article, meta, profile, resource),
-      };
+        twitter: buildTwitterThread(data.twitter, { ...article, title: cleanSourceHeadline }, meta, profile, resource),
+      }, sanitizeCtx);
     }
   } catch (err) {
     console.warn("⚠️ AI synthesis fallback:", err.message);
   }
 
+  const coreFacts = resource.solutionFacts || "Ensure timely monthly ECR remittances by the 15th to avoid penal interest and damages.";
+
   // High-Fidelity Programmatic Fallback (Zero Hallucination, 100% Context Alignment)
-  return {
+  return sanitizeOmnichannelOutput({
     article,
-    headline: article.title,
+    headline: cleanSourceHeadline,
     category: meta.category,
     categoryBadge: meta.categoryBadge,
     governanceTag: meta.governanceTag,
@@ -513,15 +590,14 @@ Return ONLY a valid JSON object matching this schema:
     source: article.source,
     pubDate: article.pubDate,
     trendingHashtags: meta.trendingHashtags || ["#EPFO", "#Compliance", "#LabourLaw", "#HRTech", "#Payroll"],
-    linkedin: `🚨 Most Indian employers and HR teams don't realize their statutory exposures until an inquiry is initiated under Section 7A or damages are levied under Section 14B.
+    linkedin: `🏛️ [Day ${dayNum} • Statutory Compliance Advisory] ${cleanSourceHeadline}
 
-🏛️ [DAY ${dayNum} • STATUTORY COMPLIANCE ADVISORY]
-${article.title}
+Many Indian employers and HR teams overlook statutory compliance exposures until an inquiry under Section 7A or damages under Section 14B arise.
 
-📊 The Regulatory Framework & Financial Exposure:
-• Governing Act: ${meta.governanceTag}
-• Direct Financial Liability: Belated monthly remittances trigger automatic simple interest under Section 7Q (12% p.a.) plus statutory penal damages under Section 14B scaling up to 25%.
-• Operational Reality: ${meta.solutionFacts || 'Ensure timely monthly ECR remittance by the 15th to maintain clean audit standing.'}
+📊 Regulatory Framework & Financial Exposure:
+• Governing Mandate: ${meta.governanceTag}
+• Financial Liability: Delayed monthly remittances attract mandatory simple interest at 12% p.a. under Section 7Q plus penal damages under Section 14B scaling up to 25%.
+• Operational Reality: ${coreFacts}
 
 🔍 Key Strategic Highlights for Leadership & Payroll Teams:
 1️⃣ ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}
@@ -529,31 +605,47 @@ ${article.title}
 3️⃣ ${meta.keyPoints[2].badge}: ${meta.keyPoints[2].text}
 
 📋 4-Step Strategic Action Plan for Employers:
-• Step 1: Reconcile gross vs. EPF contributory wages across all contractor and payroll ledgers before monthly filing.
-• Step 2: Verify Annexure-K synchronization and electronic transfer requests to avoid employee dispute backlogs.
-• Step 3: Ensure strict Aadhaar-UAN seeding and digital signature certificate (DSC) validity on the Unified Portal.
-• Step 4: Conduct monthly pre-deposit compliance audits rather than relying on year-end financial reconciliation.
+• Step 1: Reconcile gross wages against EPF contributory wages across all contractor and payroll ledgers before monthly filing.
+• Step 2: Verify Annexure-K synchronization and electronic transfer requests to avoid employee grievance backlogs.
+• Step 3: Ensure accurate Aadhaar-UAN seeding and active Digital Signature Certificate (DSC) validity on the Unified Portal.
+• Step 4: Conduct monthly pre-deposit compliance reviews rather than waiting for year-end audits.
 
-💡 What Salaried Employees & Members Must Check:
-• Regularly inspect your monthly Member Passbook to verify that employer deductions match payroll slips.
-• Never disclose UAN passwords, login credentials, or OTPs to unauthorized third parties.
+💡 What Salaried Employees Must Check:
+• Inspect your monthly Member Passbook to confirm employer contributions match salary slips.
+• Never share UAN passwords, login credentials, or OTPs with unauthorized third parties.
 
 🎁 FREE COMPLIANCE RESOURCE:
-Want our comprehensive EPFO Audit Checklist & Automated Penal Damages Calculator?
-Comment "${dmKwLinkedin}" below and our compliance desk will message you the complete toolkit.
+Want our comprehensive EPFO Audit Checklist and Compliance Toolkit?
+Comment "${dmKwLinkedin}" below and our team will share the full resource.
 
-📌 Read our complete verified legal breakdown & worked calculation example:
+📌 Read our complete step-by-step legal breakdown and worked calculation examples:
 👉 ${resource.url}
 
 ${(meta.trendingHashtags || ["#EPFO", "#Compliance", "#LabourLaw", "#HRLeadership", "#PayrollManagement", "#CorporateGovernance", "#IndiaBusiness"]).join(" ")}`,
-    instagram: `Comment "${dmKwInsta}" and I'll DM you the official circular PDF & checklist 👇\n\n${mythHook}\n\nHere is the real statutory breakdown every salaried professional and employer must know:\n1️⃣ ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}\n2️⃣ ${meta.keyPoints[1].badge}: ${meta.keyPoints[1].text}\n3️⃣ ${meta.keyPoints[2].badge}: ${meta.keyPoints[2].text}\n\nThis is Day ${dayNum} of ${series.seriesTitle}.\n\nDid your employer deposit your PF on time? Let's discuss in the comments 👇\n\n📌 Save this post for your compliance records!\n🔗 Complete guide: ${resource.url} (link in bio: ${profile.websiteUrl})\n\n${(meta.trendingHashtags || ["#EPFO", "#PFWithdrawal", "#HRCompliance", "#PayrollIndia", "#LabourLaw", "#IndianBusiness"]).join(" ")}`,
-    facebook: `📢 Comment "${dmKwFb}" below to get our complete EPFO Compliance Checklist & Resolution Guide sent directly to you!
+    instagram: `Comment "${dmKwInsta}" and I'll DM you the official checklist and summary 👇
 
-🔔 [Day ${dayNum} Regulatory Advisory] ${article.title}
+${mythHook}
 
-Essential Statutory Breakdown for Employers & Employees:
+Here is the statutory breakdown every salaried professional and employer must know:
+1️⃣ ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}
+2️⃣ ${meta.keyPoints[1].badge}: ${meta.keyPoints[1].text}
+3️⃣ ${meta.keyPoints[2].badge}: ${meta.keyPoints[2].text}
+
+This is Day ${dayNum} of ${series.seriesTitle}.
+
+Did your employer deposit your PF on time? Share your thoughts in the comments 👇
+
+📌 Save this post for your compliance records!
+🔗 Complete guide: ${resource.url} (link in bio: ${profile.websiteUrl})
+
+${(meta.trendingHashtags || ["#EPFO", "#PFWithdrawal", "#HRCompliance", "#PayrollIndia", "#LabourLaw", "#IndianBusiness"]).join(" ")}`,
+    facebook: `📢 Comment "${dmKwFb}" below to receive our complete EPFO Compliance Checklist and Resolution Guide.
+
+🔔 [Day ${dayNum} Regulatory Advisory] ${cleanSourceHeadline}
+
+Essential Statutory Breakdown for Employers and Employees:
 • Governing Mandate: ${meta.governanceTag}
-• Core Rule: ${meta.solutionFacts || 'Compliance filing deadlines must be strictly maintained to prevent penal interest and damages.'}
+• Core Rule: ${coreFacts}
 
 📌 Key Highlights & Operational Realities:
 • ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}
@@ -562,14 +654,14 @@ Essential Statutory Breakdown for Employers & Employees:
 
 💡 Action Plan:
 1. Verify monthly ECR submissions on the EPFO Employer Portal before the 15th.
-2. Cross-check member KYC and Aadhaar seeding to ensure seamless pension transfer processing.
-3. Keep digital records of all Joint Declarations and Annexure-K filings.
+2. Cross-check member KYC and Aadhaar seeding to ensure smooth pension and claim processing.
+3. Retain digital records of all Joint Declarations and Annexure-K filings.
 
 👉 Read our full breakdown and access calculators at: ${resource.url}
 
 ${(meta.trendingHashtags || ["#Compliance", "#EPFO", "#LabourLaw", "#BusinessIndia", "#Payroll"]).slice(0, 5).join(" ")}`,
-    twitter: buildTwitterThread(null, article, meta, profile, resource)
-  };
+    twitter: buildTwitterThread(null, { ...article, title: cleanSourceHeadline }, meta, profile, resource)
+  }, sanitizeCtx);
 }
 
 function buildTwitterThread(rawTwitter, article, meta, profile, resource) {
@@ -613,6 +705,7 @@ function buildTwitterThread(rawTwitter, article, meta, profile, resource) {
 
 module.exports = {
   generateOmnichannelPost,
+  sanitizeOmnichannelOutput,
   savePostedHeadline,
   getSeriesInfo,
   advanceSeriesDay,

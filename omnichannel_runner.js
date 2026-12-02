@@ -187,7 +187,12 @@ async function runOmnichannel({ platforms = ["linkedin", "instagram", "facebook"
   const anySuccess = Object.values(results).some(v => v === "SUCCESS");
   if (content && content.headline && anySuccess) {
     try {
-      savePostedHeadline(content.headline, content.source);
+      savePostedHeadline(
+        content.headline,
+        content.source,
+        content.pubDate || "",
+        (content.article && content.article.title) || ""
+      );
       log(`📝 Recorded headline "${content.headline}" to posted history.`);
 
       const nextDay = advanceSeriesDay();

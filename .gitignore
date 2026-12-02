@@ -1,5 +1,6 @@
 node_modules
-
+!.env.example
+*.pid
 secrets.json
 SECRETS.js
 
