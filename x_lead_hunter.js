@@ -485,7 +485,8 @@ CRITICAL LEGAL, STATUTORY & QUALITY RULES (STRICT COMPLIANCE):
 2. NEVER TAG @socialepfo OR ANY GOVERNMENT HANDLES: Use "EPFO" only as a plain noun.
 3. NO FALSE GUARANTEES: Never promise guaranteed claim approvals or illegal bypasses. Only provide accurate statutory advice under the EPF & MP Act, 1952, EPFO SOP 2024–2025, Joint Declaration rules, Form 13 / CPGRAMS / EPFiGMS escalation.
 4. ACCURATE RESOLUTION PROCESS IN TWEET 1:
-   - ${isMention ? `Start with "${userHandle} Hello! Thanks for reaching out to CorporateCompliance."` : `Start with "${userHandle} Hello!"`}
+   - NEVER say "Thanks for reaching out" or "Thank you for contacting" (if they tagged EPFO, they were addressing EPFO, not us).
+   - Start cleanly with: "${userHandle} Hi! Saw your EPFO query — quick independent tip:"
    - Give the EXACT root cause AND concrete step-by-step resolution process tailored to their thread (e.g., if GERR-01 manual linking fails + grievances closed: align Name/DOB/Father's name via Joint Declaration with ex-employer, escalate closed EPFiGMS via CPGRAMS/Regional Office with Aadhaar/PAN/UAN proofs, then submit Form 13 transfer).
    - Include ONLY a verified, topic-matching link (${resourceUrl} or https://corporatecompliance.in/epfo-error).
    - End with "(1/2)"
@@ -860,7 +861,7 @@ ${WA_CONVERSION_LINK}
 TASK:
 1. Answer their exact EPFO question/issue accurately and politely in 2-4 crisp sentences based on the DM context & EPFO Intelligence.
 2. Attract & guide them to our WhatsApp AI Bot (${WA_CONVERSION_LINK}) where our AI & EPFO specialist desk can inspect their passbook/error screenshots 1-on-1 and resolve the case end-to-end.
-3. Never claim to be EPFO or government; include a brief note: "[Independent Advisory Desk — Not Affiliated with EPFO/Govt]".
+3. Never claim to be EPFO or government, and NEVER say "Thank you for reaching out" if they tagged EPFO; include a brief note: "[Independent Advisory Desk — Not Affiliated with EPFO/Govt]".
 4. Keep the total DM concise (under 700 characters) and friendly. Output plain text only.`;
 
   for (const model of modelsToTry) {
@@ -882,7 +883,7 @@ TASK:
     }
   }
 
-  return `Hello ${senderName}! Thank you for reaching out to CorporateCompliance. To get an accurate 1-on-1 audit of your EPFO passbook, claim status, or error screenshot, please message our WhatsApp Advisory AI Bot directly: 📲 ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+  return `Hi ${senderName}! We are CorporateCompliance (an independent EPFO advisory desk, not affiliated with EPFO/Govt). For an accurate 1-on-1 audit of your EPFO passbook, claim status, or error screenshot, message our WhatsApp Advisory AI Bot directly: 📲 ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 }
 
 async function unlockXChatPasscodeIfPrompted(page) {
