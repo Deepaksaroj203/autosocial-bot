@@ -205,6 +205,73 @@ function generateMythHook(title, category) {
 }
 
 /**
+ * Applies instagram-agent-skill rules (ig-human + ig-caption) to Instagram captions:
+ * - Strips invisible Unicode watermarks & normalizes non-breaking spaces
+ * - Replaces em-dashes / en-dashes and AI-slop clichés with plain English
+ * - Enforces <= 125-char above-the-fold first line hook
+ * - Strips generic spam hashtags (#viral/#fyp/#explorepage) & caps at 5 targeted tags
+ */
+function humanizeInstagramCaption(rawText) {
+  if (!rawText) return "";
+  let text = String(rawText)
+    .replace(/[\u200B-\u200F\u202F\u2060\u2063\uFEFF\u00AD]/g, "")
+    .replace(/[\u00A0\u2002\u2003\u2007\u2009]/g, " ")
+    .replace(/\s*[—–]\s*/g, ", ");
+
+  const slopReplacements = [
+    [/\bdelve\s+into\b/gi, "look at"],
+    [/\bdelve\b/gi, "dig"],
+    [/\bleverage\b/gi, "use"],
+    [/\brobust\b/gi, "solid"],
+    [/\bseamless(?:ly)?\b/gi, "smooth"],
+    [/\bcrucial\b/gi, "key"],
+    [/\bgame[- ]changer\b/gi, "big shift"],
+    [/\bunlock\b/gi, "open up"],
+    [/\bnavigate\s+the\s+complexities\s+of\b/gi, "handle"],
+    [/\bstop\s+scrolling[!.]?\s*/gi, ""],
+    [/\bfollow\s+for\s+more[!.]?\s*/gi, ""]
+  ];
+  for (const [pattern, replacement] of slopReplacements) {
+    text = text.replace(pattern, replacement);
+  }
+
+  // Strip generic spam tags and cap hashtags at 5 targeted CorporateCompliance/EPFO tags
+  const bannedTags = new Set(["#viral", "#fyp", "#foryou", "#foryoupage", "#explorepage", "#reels", "#trending", "#instagood"]);
+  const lines = text.split(/\r?\n/);
+  const cleanedLines = [];
+  const collectedTags = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(#[A-Za-z0-9_]+\s*)+$/.test(trimmed)) {
+      for (const tag of trimmed.split(/\s+/)) {
+        const lower = tag.toLowerCase();
+        if (!bannedTags.has(lower) && !collectedTags.some((t) => t.toLowerCase() === lower)) {
+          collectedTags.push(tag);
+        }
+      }
+      continue;
+    }
+    cleanedLines.push(line.replace(/[ \t]{2,}/g, " ").trimEnd());
+  }
+
+  // Enforce <= 125-char visible hook on line 1 (before "... more")
+  if (cleanedLines.length > 0 && cleanedLines[0].trim().length > 125) {
+    const first = cleanedLines[0].trim();
+    const cut = first.slice(0, 122).replace(/\s+\S*$/, "");
+    cleanedLines[0] = (cut || first.slice(0, 122)) + "...";
+  }
+
+  const finalTags = (collectedTags.length > 0
+    ? collectedTags
+    : ["#EPFO", "#CorporateCompliance", "#PFWithdrawal", "#HRCompliance", "#LabourLaw"]
+  ).slice(0, 5);
+
+  const body = cleanedLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return `${body}\n\n${finalTags.join(" ")}`.trim();
+}
+
+/**
  * Cleans non-English leaks (e.g. Khasi/Hinglish), ALL-CAPS headlines, and punctuation spacing.
  */
 function sanitizeOmnichannelOutput(output, context = {}) {
@@ -251,7 +318,7 @@ function sanitizeOmnichannelOutput(output, context = {}) {
     insight: cleanBlock(output.insight || "Verify active establishment filings and compliance records."),
     keyPoints: sanitizedKeyPoints,
     linkedin: cleanBlock(output.linkedin),
-    instagram: cleanBlock(output.instagram),
+    instagram: humanizeInstagramCaption(cleanBlock(output.instagram)),
     facebook: cleanBlock(output.facebook),
     twitter: sanitizedTwitter
   };
@@ -485,16 +552,14 @@ STRICT HIGH-ENGAGEMENT RULES BY PLATFORM:
    - Full Link: '👉 Read the complete guide and check eligibility at: ${resource.url}'
    - Closing engagement question + 4-5 relevant hashtags.
 
-4. INSTAGRAM (ENGLISH-ONLY HIGH-SAVE EDUCATIONAL CAPTION):
-   - LINE 1: 'Comment "${dmKwInsta}" and I\'ll DM you the official checklist and summary 👇'
+4. INSTAGRAM (ENGLISH-ONLY HIGH-SAVE CAPTION — IG-HUMAN + IG-CAPTION STYLE):
+   - LINE 1 (HOOK): Punchy plain-English hook strictly under 125 characters so it never cuts off before "... more". NO leading emojis, NO AI slop ("delve", "leverage", "robust", "seamless", "crucial", "stop scrolling", "follow for more"), NO em-dashes.
    - LINE 2: Empty line.
-   - LINE 3: Clean English pattern-interrupt hook about this topic (zero Hinglish).
-   - LINES 4-7: 3 numbered points (1️⃣, 2️⃣, 3️⃣) clearly explaining the statutory rule, what changed, and the exact action to take.
-   - LINE 8: 'This is Day ${dayNum} of ${series.seriesTitle}.'
-   - LINE 9: Short English discussion question.
-   - LINE 10: '📌 Save this post for your compliance records!'
-   - LINE 11: '🔗 Complete guide: ${resource.url} (link in bio: ${profile.websiteUrl})'
-   - LINE 12: 5-8 relevant hashtags.
+   - LINES 3-7: Short, scannable 2-3 line paragraphs + 3 concrete numbered points (1., 2., 3.) with real statutory details (UAN, ECR, Section 7A/14B, deadlines) written like a human advisor, using contractions naturally.
+   - LINE 8: 'Day ${dayNum} of ${series.seriesTitle}. Save this for your compliance records.'
+   - LINE 9: Single clear keyword CTA: 'Comment "${dmKwInsta}" and I\'ll send you the official EPFO checklist.'
+   - LINE 10: 'Full statutory breakdown via link in bio (${profile.websiteUrl})' (do NOT paste raw https:// URLs in Instagram caption body).
+   - LINE 11: 3 to 5 targeted hashtags MAX (e.g. #EPFO #CorporateCompliance #HRCompliance #PayrollIndia #LabourLaw) — NEVER #viral, #fyp, or #explorepage.
 
 Return ONLY a valid JSON object matching this schema:
 {
@@ -622,23 +687,21 @@ Comment "${dmKwLinkedin}" below and our team will share the full resource.
 👉 ${resource.url}
 
 ${(meta.trendingHashtags || ["#EPFO", "#Compliance", "#LabourLaw", "#HRLeadership", "#PayrollManagement", "#CorporateGovernance", "#IndiaBusiness"]).join(" ")}`,
-    instagram: `Comment "${dmKwInsta}" and I'll DM you the official checklist and summary 👇
+    instagram: `${mythHook}
 
-${mythHook}
+Here is the statutory breakdown every salaried professional and HR team needs right now:
 
-Here is the statutory breakdown every salaried professional and employer must know:
-1️⃣ ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}
-2️⃣ ${meta.keyPoints[1].badge}: ${meta.keyPoints[1].text}
-3️⃣ ${meta.keyPoints[2].badge}: ${meta.keyPoints[2].text}
+1. ${meta.keyPoints[0].badge}: ${meta.keyPoints[0].text}
+2. ${meta.keyPoints[1].badge}: ${meta.keyPoints[1].text}
+3. ${meta.keyPoints[2].badge}: ${meta.keyPoints[2].text}
 
-This is Day ${dayNum} of ${series.seriesTitle}.
+Day ${dayNum} of ${series.seriesTitle}. Save this for your compliance records.
 
-Did your employer deposit your PF on time? Share your thoughts in the comments 👇
+Comment "${dmKwInsta}" and I'll send you the official EPFO checklist.
 
-📌 Save this post for your compliance records!
-🔗 Complete guide: ${resource.url} (link in bio: ${profile.websiteUrl})
+Full breakdown via link in bio (${profile.websiteUrl})
 
-${(meta.trendingHashtags || ["#EPFO", "#PFWithdrawal", "#HRCompliance", "#PayrollIndia", "#LabourLaw", "#IndianBusiness"]).join(" ")}`,
+${(meta.trendingHashtags || ["#EPFO", "#CorporateCompliance", "#PFWithdrawal", "#HRCompliance", "#LabourLaw"]).slice(0, 5).join(" ")}`,
     facebook: `📢 Comment "${dmKwFb}" below to receive our complete EPFO Compliance Checklist and Resolution Guide.
 
 🔔 [Day ${dayNum} Regulatory Advisory] ${cleanSourceHeadline}
@@ -706,6 +769,7 @@ function buildTwitterThread(rawTwitter, article, meta, profile, resource) {
 module.exports = {
   generateOmnichannelPost,
   sanitizeOmnichannelOutput,
+  humanizeInstagramCaption,
   savePostedHeadline,
   getSeriesInfo,
   advanceSeriesDay,
