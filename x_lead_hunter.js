@@ -930,18 +930,20 @@ async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
         }
       }
 
-      const convRows = await page.locator('[data-testid="conversation"]').all();
+      const convLocator = page.locator('[data-testid="conversation"], [data-testid*="inbox-item"], [data-testid*="conversation-item"], [data-testid="dm-inbox-panel"] [role="button"], [data-testid="dm-inbox-panel"] [role="listitem"]');
+      await page.waitForTimeout(3000);
+      const convRows = await convLocator.all();
       log(`📬 Found ${convRows.length} DM conversation(s) on ${dmUrl}.`);
 
       for (let i = 0; i < Math.min(convRows.length, 10); i++) {
         if (dmsReplied >= maxDMs) break;
         try {
-          const row = page.locator('[data-testid="conversation"]').nth(i);
+          const row = convLocator.nth(i);
           if (!await row.isVisible({ timeout: 1000 }).catch(() => false)) continue;
 
           const rowText = await row.innerText().catch(() => "");
           const convKey = rowText.split("\n")[0]?.trim() || `dm_${i}`;
-          if (!convKey || /messages|search/i.test(convKey)) continue;
+          if (!convKey || /^(messages|search|chat|other|new chat|message requests)$/i.test(convKey)) continue;
 
           await row.click({ force: true });
           await page.waitForTimeout(2000);
@@ -952,7 +954,7 @@ async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
             await page.waitForTimeout(1200);
           }
 
-          const entries = await page.locator('[data-testid="messageEntry"]').all();
+          const entries = await page.locator('[data-testid="messageEntry"], [data-testid*="message-text"], [data-testid="dm-conversation-panel"] [role="listitem"]').all();
           if (!entries.length) continue;
 
           const recentMsgs = [];
