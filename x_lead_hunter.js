@@ -896,9 +896,15 @@ async function unlockXChatPasscodeIfPrompted(page) {
     return false;
   }
   log("🔓 Entering 4-digit X_CHAT_PIN to unlock encrypted X Chat DMs...");
-  await pinPrompt.click({ force: true });
-  await page.keyboard.type(pin, { delay: 120 });
-  await page.waitForTimeout(4500);
+  const box = await pinPrompt.boundingBox().catch(() => null);
+  if (box) {
+    await page.mouse.click(box.x + 28, box.y + box.height / 2);
+  } else {
+    await pinPrompt.click({ force: true });
+  }
+  await page.waitForTimeout(300);
+  await page.keyboard.type(pin, { delay: 180 });
+  await page.waitForTimeout(8500);
   return true;
 }
 
@@ -930,7 +936,7 @@ async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
         }
       }
 
-      const convLocator = page.locator('[data-testid="conversation"], [data-testid*="inbox-item"], [data-testid*="conversation-item"], [data-testid="dm-inbox-panel"] [role="button"], [data-testid="dm-inbox-panel"] [role="listitem"]');
+      const convLocator = page.locator('[data-testid^="dm-conversation-item-"], [data-testid="conversation"]');
       await page.waitForTimeout(3000);
       const convRows = await convLocator.all();
       log(`📬 Found ${convRows.length} DM conversation(s) on ${dmUrl}.`);
@@ -954,7 +960,7 @@ async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
             await page.waitForTimeout(1200);
           }
 
-          const entries = await page.locator('[data-testid="messageEntry"], [data-testid*="message-text"], [data-testid="dm-conversation-panel"] [role="listitem"]').all();
+          const entries = await page.locator('[data-testid^="message-text-"], [data-testid="messageEntry"]').all();
           if (!entries.length) continue;
 
           const recentMsgs = [];
@@ -977,7 +983,7 @@ async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
           log(`📩 New/unanswered DM from "${convKey}": "${lastMsg.replace(/\n/g, " ").slice(0, 100)}..."`);
           const dmReply = await generateDmReply(recentMsgs.join("\n---\n"), convKey);
 
-          const composer = page.locator('[data-testid="dmComposerTextInput"], [contenteditable="true"]').first();
+          const composer = page.locator('[data-testid="dm-composer-textarea"], [data-testid="dmComposerTextInput"]').first();
           if (!await composer.isVisible({ timeout: 3000 }).catch(() => false)) {
             log(`⚠️ DM composer not visible for "${convKey}" (might be restricted). Skipping.`);
             continue;
