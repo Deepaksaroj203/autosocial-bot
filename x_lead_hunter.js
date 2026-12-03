@@ -885,88 +885,127 @@ TASK:
   return `Hello ${senderName}! Thank you for reaching out to CorporateCompliance. To get an accurate 1-on-1 audit of your EPFO passbook, claim status, or error screenshot, please message our WhatsApp Advisory AI Bot directly: 📲 ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 }
 
+async function unlockXChatPasscodeIfPrompted(page) {
+  const pin = (process.env.X_CHAT_PIN || "").trim();
+  const pinPrompt = page.locator('[data-testid="pin-code-input-container"]').first();
+  if (!await pinPrompt.isVisible({ timeout: 2500 }).catch(() => false)) {
+    return true;
+  }
+  if (!/^\d{4}$/.test(pin)) {
+    log("🔐 X Chat is locked by a 4-digit Passcode! Set X_CHAT_PIN=XXXX in .env (or unlock once via connect_twitter.bat) so the bot can read/reply to DMs.");
+    return false;
+  }
+  log("🔓 Entering 4-digit X_CHAT_PIN to unlock encrypted X Chat DMs...");
+  await pinPrompt.click({ force: true });
+  await page.keyboard.type(pin, { delay: 120 });
+  await page.waitForTimeout(4500);
+  return true;
+}
+
 /**
- * Checks Twitter/X Direct Messages (https://x.com/messages) and replies to unread/unanswered DMs,
+ * Checks Twitter/X Direct Messages (https://x.com/i/chat & /requests) and replies to unread/unanswered DMs,
  * funneling leads to the WhatsApp AI Bot.
  */
 async function checkAndReplyToDMs(page, tracker, { maxDMs = 5 } = {}) {
   let dmsReplied = 0;
-  log(`✉️ Checking Twitter/X Direct Messages (https://x.com/messages)...`);
+  log(`✉️ Checking Twitter/X Direct Messages (https://x.com/i/chat)...`);
 
   try {
-    await page.goto("https://x.com/messages", { waitUntil: "domcontentloaded", timeout: 35000 });
-    await page.waitForTimeout(3500);
+    await page.goto("https://x.com/i/chat", { waitUntil: "domcontentloaded", timeout: 35000 });
+    await page.waitForTimeout(7000);
 
-    const convRows = await page.locator('[data-testid="conversation"]').all();
-    log(`📬 Found ${convRows.length} DM conversation(s).`);
+    const unlocked = await unlockXChatPasscodeIfPrompted(page);
+    if (!unlocked) return 0;
 
-    for (let i = 0; i < Math.min(convRows.length, 10); i++) {
+    // Check both Inbox and Message Requests (dismissing intro modal if present)
+    for (const dmUrl of ["https://x.com/i/chat", "https://x.com/i/chat/requests"]) {
       if (dmsReplied >= maxDMs) break;
-      try {
-        const row = page.locator('[data-testid="conversation"]').nth(i);
-        if (!await row.isVisible({ timeout: 1000 }).catch(() => false)) continue;
-
-        const rowText = await row.innerText().catch(() => "");
-        const convKey = rowText.split("\n")[0]?.trim() || `dm_${i}`;
-        if (!convKey || /messages|search/i.test(convKey)) continue;
-
-        await row.click({ force: true });
-        await page.waitForTimeout(2000);
-
-        const entries = await page.locator('[data-testid="messageEntry"]').all();
-        if (!entries.length) continue;
-
-        const recentMsgs = [];
-        for (const entry of entries.slice(-8)) {
-          const txt = await entry.innerText().catch(() => "");
-          if (txt && txt.trim()) recentMsgs.push(txt.trim());
+      if (dmUrl.endsWith("/requests")) {
+        await page.goto(dmUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+        await page.waitForTimeout(4000);
+        const dismissBtn = page.locator('button:has-text("Dismiss")').first();
+        if (await dismissBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await dismissBtn.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(1000);
         }
-        if (!recentMsgs.length) continue;
+      }
 
-        const lastMsg = recentMsgs[recentMsgs.length - 1];
-        // Skip if the last message was already sent by our bot (contains our WhatsApp link or disclaimer)
-        if (lastMsg.includes(WA_PHONE) || lastMsg.includes("Not Affiliated with EPFO") || lastMsg.includes("CorporateCompliance")) {
-          continue;
+      const convRows = await page.locator('[data-testid="conversation"]').all();
+      log(`📬 Found ${convRows.length} DM conversation(s) on ${dmUrl}.`);
+
+      for (let i = 0; i < Math.min(convRows.length, 10); i++) {
+        if (dmsReplied >= maxDMs) break;
+        try {
+          const row = page.locator('[data-testid="conversation"]').nth(i);
+          if (!await row.isVisible({ timeout: 1000 }).catch(() => false)) continue;
+
+          const rowText = await row.innerText().catch(() => "");
+          const convKey = rowText.split("\n")[0]?.trim() || `dm_${i}`;
+          if (!convKey || /messages|search/i.test(convKey)) continue;
+
+          await row.click({ force: true });
+          await page.waitForTimeout(2000);
+
+          const acceptBtn = page.locator('button:has-text("Accept")').first();
+          if (await acceptBtn.isVisible({ timeout: 1200 }).catch(() => false)) {
+            await acceptBtn.click({ force: true }).catch(() => {});
+            await page.waitForTimeout(1200);
+          }
+
+          const entries = await page.locator('[data-testid="messageEntry"]').all();
+          if (!entries.length) continue;
+
+          const recentMsgs = [];
+          for (const entry of entries.slice(-8)) {
+            const txt = await entry.innerText().catch(() => "");
+            if (txt && txt.trim()) recentMsgs.push(txt.trim());
+          }
+          if (!recentMsgs.length) continue;
+
+          const lastMsg = recentMsgs[recentMsgs.length - 1];
+          if (lastMsg.includes(WA_PHONE) || lastMsg.includes("Not Affiliated with EPFO") || lastMsg.includes("CorporateCompliance")) {
+            continue;
+          }
+
+          const fingerprint = `${convKey}::${lastMsg.slice(0, 120)}`;
+          if (tracker.repliedDMs?.[convKey]?.lastMsgFingerprint === fingerprint) {
+            continue;
+          }
+
+          log(`📩 New/unanswered DM from "${convKey}": "${lastMsg.replace(/\n/g, " ").slice(0, 100)}..."`);
+          const dmReply = await generateDmReply(recentMsgs.join("\n---\n"), convKey);
+
+          const composer = page.locator('[data-testid="dmComposerTextInput"], [contenteditable="true"]').first();
+          if (!await composer.isVisible({ timeout: 3000 }).catch(() => false)) {
+            log(`⚠️ DM composer not visible for "${convKey}" (might be restricted). Skipping.`);
+            continue;
+          }
+
+          await composer.click({ force: true });
+          await page.waitForTimeout(300);
+          await page.keyboard.insertText(dmReply);
+          await page.waitForTimeout(800);
+
+          const sendBtn = page.locator('[data-testid="dmComposerSendButton"]').first();
+          if (await sendBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+            await sendBtn.click({ force: true });
+          } else {
+            await page.keyboard.press("Enter");
+          }
+          await page.waitForTimeout(2000);
+
+          tracker.repliedDMs[convKey] = {
+            lastMsgFingerprint: fingerprint,
+            repliedAt: new Date().toISOString(),
+            userHandle: convKey
+          };
+          tracker.totalLeadsContacted++;
+          dmsReplied++;
+          saveTracker(tracker);
+          log(`✅ Replied to DM from "${convKey}" and funneled to WhatsApp AI Bot!`);
+        } catch (dmErr) {
+          log(`⚠️ Error processing DM conversation #${i}: ${dmErr.message}`);
         }
-
-        const fingerprint = `${convKey}::${lastMsg.slice(0, 120)}`;
-        if (tracker.repliedDMs?.[convKey]?.lastMsgFingerprint === fingerprint) {
-          continue;
-        }
-
-        log(`📩 New/unanswered DM from "${convKey}": "${lastMsg.replace(/\n/g, " ").slice(0, 100)}..."`);
-        const dmReply = await generateDmReply(recentMsgs.join("\n---\n"), convKey);
-
-        const composer = page.locator('[data-testid="dmComposerTextInput"]').first();
-        if (!await composer.isVisible({ timeout: 3000 }).catch(() => false)) {
-          log(`⚠️ DM composer not visible for "${convKey}" (might be restricted). Skipping.`);
-          continue;
-        }
-
-        await composer.click({ force: true });
-        await page.waitForTimeout(300);
-        await page.keyboard.insertText(dmReply);
-        await page.waitForTimeout(800);
-
-        const sendBtn = page.locator('[data-testid="dmComposerSendButton"]').first();
-        if (await sendBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await sendBtn.click({ force: true });
-        } else {
-          await page.keyboard.press("Enter");
-        }
-        await page.waitForTimeout(2000);
-
-        tracker.repliedDMs[convKey] = {
-          lastMsgFingerprint: fingerprint,
-          repliedAt: new Date().toISOString(),
-          userHandle: convKey
-        };
-        tracker.totalLeadsContacted++;
-        dmsReplied++;
-        saveTracker(tracker);
-        log(`✅ Replied to DM from "${convKey}" and funneled to WhatsApp AI Bot!`);
-      } catch (dmErr) {
-        log(`⚠️ Error processing DM conversation #${i}: ${dmErr.message}`);
       }
     }
   } catch (err) {
