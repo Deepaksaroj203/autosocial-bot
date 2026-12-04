@@ -22,8 +22,8 @@ const TRACKER_FILE = path.join(__dirname, "x_leads_tracker.json");
 const LOG_FILE = path.join(__dirname, "x_lead_hunter.log");
 
 const WA_PHONE = "919855576034";
-const WA_PREFILLED_MSG = "Hi, I saw your reply on Twitter regarding my EPFO issue. Need 1-on-1 assistance.";
-const WA_CONVERSION_LINK = `https://wa.me/${WA_PHONE}?text=${encodeURIComponent(WA_PREFILLED_MSG)}`;
+const PORTAL_URL = "https://corporatecompliance.in";
+const WA_CONVERSION_LINK = `https://wa.me/${WA_PHONE}`;
 const OUR_TWITTER_HANDLE = "@EPFOCompliance";
 
 const LOCAL_EPFO_API_URL = (process.env.LOCAL_EPFO_API_URL || process.env.LOCAL_API_URL || "http://127.0.0.1:8000").trim();
@@ -477,8 +477,10 @@ Title: "${resourceTitle}"
 URL: ${resourceUrl}
 (IMPORTANT: Only include ${resourceUrl} if its topic genuinely matches the user's exact issue! If it is off-topic, use https://corporatecompliance.in/epfo-error instead.)
 
-Our WhatsApp 1-on-1 Advisory Desk Link:
-${WA_CONVERSION_LINK}
+Our Complete Solution Portal & Clean WhatsApp Desk:
+- Portal: ${PORTAL_URL}
+- Direct WhatsApp: ${WA_CONVERSION_LINK} (+91 98555 76034)
+(NEVER output ?text=... or %20 URLs — use clean links only.)
 
 CRITICAL LEGAL, STATUTORY & QUALITY RULES (STRICT COMPLIANCE):
 1. ZERO GOVERNMENT IMPERSONATION: We are CorporateCompliance, an independent private consultancy and statutory advisory desk. Never claim to be EPFO officers or government representatives.
@@ -491,8 +493,8 @@ CRITICAL LEGAL, STATUTORY & QUALITY RULES (STRICT COMPLIANCE):
    - Include ONLY a verified, topic-matching link (${resourceUrl} or https://corporatecompliance.in/epfo-error).
    - End with "(1/2)"
    - STRICT LIMIT: Total Tweet 1 length MUST BE UNDER 275 CHARACTERS (URL counts as 23 chars on X, so keep text crisp and complete without cutting off mid-sentence!).
-5. TWEET 2 (1-on-1 Consultation Invite & WhatsApp Funnel + Mandatory Legal Disclaimer):
-   - Format: "${userHandle} Need 1-on-1 passbook/grievance audit & end-to-end resolution? Connect with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]"
+5. TWEET 2 (CorporateCompliance End-to-End Solution + Mandatory Legal Disclaimer):
+   - Format: "${userHandle} Need a complete 1-on-1 EPFO passbook audit, Joint Declaration & claim resolution? Visit ${PORTAL_URL} or message our desk: ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]"
    - STRICT LIMIT: Total Tweet 2 length MUST BE UNDER 275 CHARACTERS.
 6. Output ONLY valid JSON (no markdown formatting, no backticks):
    {"tweet1": "...", "tweet2": "...", "diagnosisSummary": "...", "chosenResourceUrl": "..."}`;
@@ -547,7 +549,7 @@ CRITICAL LEGAL, STATUTORY & QUALITY RULES (STRICT COMPLIANCE):
 
   // Robust deterministic fallback if Gemini fails
   const t1 = `${userHandle} Hello! Under EPFO rules, align Name/DOB/KYC on old PF ID & UAN via Joint Declaration, then file Form 13 transfer or escalate closed EPFiGMS via CPGRAMS. Guide: https://corporatecompliance.in/epfo-error (1/2)`;
-  const t2 = `${userHandle} For 1-on-1 passbook audit & case resolution, connect with our WhatsApp Advisory Desk: 📲 ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+  const t2 = `${userHandle} Need a complete 1-on-1 EPFO audit & claim resolution? Visit ${PORTAL_URL} or WhatsApp our desk: ${WA_CONVERSION_LINK} (2/2)\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 
   return {
     tweet1: safeTrimTweetForX(sanitizeReplyText(t1), 278),
@@ -855,12 +857,13 @@ ${dmContext.slice(0, 3000)}
 
 ${epfoIntel ? `EPFO INTELLIGENCE SYSTEM ANALYSIS:\n"""\n${epfoIntel.slice(0, 3500)}\n"""\n` : ""}
 
-Our WhatsApp AI Bot & 1-on-1 Advisory Desk Link:
-${WA_CONVERSION_LINK}
+Our Complete EPFO Resolution Portal & Clean WhatsApp Desk:
+- Total Solution Portal: ${PORTAL_URL}
+- Direct WhatsApp Desk: ${WA_CONVERSION_LINK} (+91 98555 76034)
 
 TASK:
 1. Answer their exact EPFO question/issue accurately and politely in 2-4 crisp sentences based on the DM context & EPFO Intelligence.
-2. Attract & guide them to our WhatsApp AI Bot (${WA_CONVERSION_LINK}) where our AI & EPFO specialist desk can inspect their passbook/error screenshots 1-on-1 and resolve the case end-to-end.
+2. Position CorporateCompliance (${PORTAL_URL}) as the complete end-to-end solution (passbook audit, Joint Declaration, Form 19/10C/13 claim resolution & grievance escalation). Invite them to start on ${PORTAL_URL} or share their error screenshot directly on WhatsApp (${WA_CONVERSION_LINK}). NEVER include ?text= or %20 query parameters in any link.
 3. Never claim to be EPFO or government, and NEVER say "Thank you for reaching out" if they tagged EPFO; include a brief note: "[Independent Advisory Desk — Not Affiliated with EPFO/Govt]".
 4. Keep the total DM concise (under 700 characters) and friendly. Output plain text only.`;
 
@@ -873,8 +876,8 @@ TASK:
       const response = await aiModel.generateContent({ contents: [{ role: "user", parts: [{ text: prompt }] }] });
       const reply = sanitizeReplyText(response.response.text().trim());
       if (reply && reply.length > 20) {
-        if (!reply.includes("wa.me/")) {
-          return `${reply}\n\n📲 Chat 1-on-1 with our WhatsApp Advisory AI Bot for instant case review: ${WA_CONVERSION_LINK}\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+        if (!reply.includes("corporatecompliance.in")) {
+          return `${reply}\n\nGet complete end-to-end resolution on ${PORTAL_URL} or share your screenshot with our WhatsApp Desk: ${WA_CONVERSION_LINK}\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
         }
         return reply;
       }
@@ -883,7 +886,7 @@ TASK:
     }
   }
 
-  return `Hi ${senderName}! We are CorporateCompliance (an independent EPFO advisory desk, not affiliated with EPFO/Govt). For an accurate 1-on-1 audit of your EPFO passbook, claim status, or error screenshot, message our WhatsApp Advisory AI Bot directly: 📲 ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
+  return `Hi ${senderName}! We are CorporateCompliance (an independent EPFO advisory desk, not affiliated with EPFO/Govt). For a complete 1-on-1 passbook audit, Joint Declaration & end-to-end claim resolution, start at ${PORTAL_URL} or share your screenshot with our WhatsApp Desk: ${WA_CONVERSION_LINK}\n\n[Independent Advisory Desk — Not Affiliated with EPFO/Govt]`;
 }
 
 async function unlockXChatPasscodeIfPrompted(page) {
