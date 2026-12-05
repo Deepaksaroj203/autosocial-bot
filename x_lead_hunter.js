@@ -23,7 +23,7 @@ const LOG_FILE = path.join(__dirname, "x_lead_hunter.log");
 
 const WA_PHONE = "919855576034";
 const PORTAL_URL = "https://corporatecompliance.in";
-const WA_CONVERSION_LINK = `https://wa.me/${WA_PHONE}`;
+const WA_CONVERSION_LINK = `https://wa.me/${WA_PHONE}?text=Hi%2C%20saw%20your%20post%20on%20X%20and%20need%20EPFO%20help`;
 const OUR_TWITTER_HANDLE = "@EPFOCompliance";
 
 const LOCAL_EPFO_API_URL = (process.env.LOCAL_EPFO_API_URL || process.env.LOCAL_API_URL || "http://127.0.0.1:8000").trim();
