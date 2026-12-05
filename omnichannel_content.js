@@ -479,6 +479,19 @@ async function generateOmnichannelPost(genAI, targetPlatform = "all") {
     ? normalizeHeadlineToEnglishTitleCase(article.title)
     : "EPFO Regulatory Update & Statutory Compliance Advisory";
   const mythHook = generateMythHook(cleanSourceHeadline, meta.category);
+  let epfoIntelContext = "";
+  try {
+    const r = await fetch("http://127.0.0.1:8000/v1/copilot/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": "epfo-admin-key-2026" },
+      body: JSON.stringify({ query: cleanSourceHeadline }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (r.ok) {
+      const d = await r.json();
+      if (d.answer_markdown) epfoIntelContext = String(d.answer_markdown).slice(0, 1400);
+    }
+  } catch (_) {}
 
   const prompt = `You are the Lead Social Media Growth Director and Senior Corporate Compliance Strategist for "${profile.name}" (${profile.websiteUrl}).
 Analyze this official regulatory news story:
@@ -488,7 +501,7 @@ Analyze this official regulatory news story:
 - Matched Corporate Compliance Guide: "${resource.title}" (${resource.url})
 - Core Solution Facts: "${resource.solutionFacts || ''}"
 - Series Context: "Day ${dayNum} of ${series.seriesTitle}"
-- English Hook Reference: "${mythHook}"
+- English Hook Reference: "${mythHook}"${epfoIntelContext ? `\n- Live EPFO Intelligence Grounding (includes official circulars & WhatsApp group updates):\n"""\n${epfoIntelContext}\n"""` : ""}
 
 MANDATORY LANGUAGE, HEADLINE & GRAMMAR RULES:
 - Use 100% Standard Business English across every single platform and JSON field.

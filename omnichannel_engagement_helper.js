@@ -113,18 +113,33 @@ function stripUrls(text) {
 }
 
 async function fetchEpfoIntelligence(queryText) {
-  const payload = JSON.stringify({ question: queryText.slice(0, 1000) });
-  const headers = { "Content-Type": "application/json", "x-api-key": EPFO_API_KEY };
-  for (const url of [`${LOCAL_EPFO_API_URL}/ask`, WEB_EPFO_API_URL]) {
-    try {
-      const res = await fetch(url, { method: "POST", headers, body: payload, signal: AbortSignal.timeout(4500) });
-      if (res.ok) {
-        const data = await res.json();
-        const ans = data.answer || data.analysis || data.response;
-        if (ans) return String(ans).slice(0, 1500);
-      }
-    } catch (_) {}
-  }
+  const headers = { "Content-Type": "application/json", "X-API-Key": EPFO_API_KEY };
+  try {
+    const res = await fetch(`${LOCAL_EPFO_API_URL}/v1/copilot/chat`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ query: queryText.slice(0, 1000) }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const ans = data.answer_markdown || data.answer;
+      if (ans) return String(ans).slice(0, 1500);
+    }
+  } catch (_) {}
+  try {
+    const res = await fetch(WEB_EPFO_API_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ question: queryText.slice(0, 1000) }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const ans = data.answer || data.analysis || data.response;
+      if (ans) return String(ans).slice(0, 1500);
+    }
+  } catch (_) {}
   return "";
 }
 
